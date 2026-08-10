@@ -18,6 +18,7 @@ final class Preferences {
         static let autoJoinHotspot = "autoJoinHotspot"
         static let hotspotSSID = "hotspotSSID"
         static let networkSleepMinutes = "networkSleepMinutes"
+        static let nudgeWiFiRadio = "nudgeWiFiRadio"
     }
 
     private init() {
@@ -37,6 +38,7 @@ final class Preferences {
             // hotspot can come back on its own; short enough that a bagged Mac
             // isn't draining all afternoon for nothing. 0 disables it.
             Key.networkSleepMinutes: 30,
+            Key.nudgeWiFiRadio: true,
         ])
     }
 
@@ -84,6 +86,13 @@ final class Preferences {
     var networkSleepMinutes: Int {
         get { d.integer(forKey: Key.networkSleepMinutes) }
         set { d.set(newValue, forKey: Key.networkSleepMinutes) }
+    }
+
+    /// Cycle the Wi-Fi radio during an outage so macOS re-runs its own auto-join,
+    /// which is the only thing that can wake an idle Personal Hotspot.
+    var nudgeWiFiRadio: Bool {
+        get { d.bool(forKey: Key.nudgeWiFiRadio) }
+        set { d.set(newValue, forKey: Key.nudgeWiFiRadio) }
     }
 
     /// Password lives in the Keychain (HotspotJoiner), never here.

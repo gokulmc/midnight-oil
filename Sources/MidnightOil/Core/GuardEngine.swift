@@ -267,11 +267,20 @@ final class GuardEngine {
     }
 
     private func maybeAttemptHotspotJoin() {
-        guard prefs.autoJoinHotspot,
-              let ssid = prefs.hotspotSSID, !ssid.isEmpty,
-              let since = offlineSince,
-              Date().timeIntervalSince(since) >= Self.joinGrace,
-              hotspot.canAttemptNow else { return }
+        guard let since = offlineSince,
+              Date().timeIntervalSince(since) >= Self.joinGrace else { return }
+
+        // No SSID configured? The radio nudge still applies — it doesn't need to
+        // know a network name, it just asks macOS to look again.
+        guard prefs.autoJoinHotspot, let ssid = prefs.hotspotSSID, !ssid.isEmpty else {
+            if prefs.nudgeWiFiRadio, hotspot.canCycleRadioNow {
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    self?.hotspot.nudgeRadio()
+                }
+            }
+            return
+        }
+        guard hotspot.canAttemptNow else { return }
 
         // join() scans and associates synchronously; never on the main thread.
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -279,9 +288,16 @@ final class GuardEngine {
             do {
                 try self.hotspot.join(ssid: ssid)
             } catch {
+                // A scan can only find networks that are transmitting. An idle
+                // Personal Hotspot broadcasts nothing, so no number of retries
+                // will ever see it — escalate to the radio nudge instead, which
+                // makes macOS re-run the auto-join that CAN wake it.
+                if case HotspotJoiner.JoinError.notBroadcasting = error,
+                   self.prefs.nudgeWiFiRadio,
+                   self.hotspot.canCycleRadioNow {
+                    self.hotspot.nudgeRadio()
+                }
                 DispatchQueue.main.async {
-                    // Expected whenever the phone's hotspot is simply off — report
-                    // it, back off, and let the network guard take over.
                     self.state.lastError = error.localizedDescription
                     self.publish()
                 }

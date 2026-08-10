@@ -41,6 +41,11 @@ final class HotspotJoiner {
     /// is the thing we're protecting.
     private var lastAttempt: Date?
     private var consecutiveFailures = 0
+    private var lastRadioCycle: Date?
+
+    /// Radio cycling is expensive relative to a scan, so it gets its own, slower
+    /// clock than the join attempts.
+    private static let radioCycleInterval: TimeInterval = 300
 
     var canAttemptNow: Bool {
         guard let last = lastAttempt else { return true }
@@ -53,6 +58,38 @@ final class HotspotJoiner {
     func resetBackoff() {
         consecutiveFailures = 0
         lastAttempt = nil
+        lastRadioCycle = nil
+    }
+
+    var canCycleRadioNow: Bool {
+        guard let last = lastRadioCycle else { return true }
+        return Date().timeIntervalSince(last) >= Self.radioCycleInterval
+    }
+
+    /// The one lever that can actually reach an idle Personal Hotspot.
+    ///
+    /// We cannot trigger Instant Hotspot ourselves — it's Bluetooth, via private
+    /// frameworks. But macOS re-runs its own auto-join (including Instant Hotspot)
+    /// when the Wi-Fi radio comes up. Measured 2026-08-10: on all three occasions
+    /// the radio was powered back on while offline, the Mac landed on 172.20.10.3
+    /// — the iPhone hotspot — within ~5s.
+    ///
+    /// Only ever called when already offline, so there is no working connection to
+    /// lose. Needs no admin rights (verified: exit 0, no prompt).
+    @discardableResult
+    func nudgeRadio() -> Bool {
+        guard let iface = CWWiFiClient.shared().interface() else { return false }
+        lastRadioCycle = Date()
+        do {
+            try iface.setPower(false)
+            Thread.sleep(forTimeInterval: 2)
+            try iface.setPower(true)
+            return true
+        } catch {
+            // Leave the radio ON if the second call is what failed.
+            try? iface.setPower(true)
+            return false
+        }
     }
 
     /// Synchronous and blocking — call it off the main thread.

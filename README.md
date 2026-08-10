@@ -94,7 +94,25 @@ seconds into an outage, with exponential backoff from 30s up to 10 minutes. The
 SSID goes in `UserDefaults`; the password goes in the Keychain
 (`kSecAttrAccessibleAfterFirstUnlock`, so it works with the screen locked).
 
-**It cannot switch your iPhone's hotspot on.** `CWInterface.associate` can only
+### Why retrying the scan alone can't work — and what does
+
+`scanForNetworks` only finds networks that are **transmitting**. An idle Personal
+Hotspot broadcasts no beacon, so it is not on the air to be found; it is visible
+only over Bluetooth, via Instant Hotspot. Retrying the scan a thousand times finds
+nothing.
+
+The app therefore escalates. macOS re-runs its own auto-join — including the
+Instant Hotspot trigger — when the Wi-Fi radio comes up, so during an outage the
+app cycles the radio (at most every 5 minutes, and only while already offline, so
+there is no working connection to lose). Wi-Fi power needs no admin rights.
+
+Evidence this works, measured 2026-08-10: on all three occasions the radio was
+powered back on while offline, the Mac landed on `172.20.10.3` — the iPhone
+hotspot — within ~5 seconds.
+
+Disable it with menu ▸ *Cycle Wi-Fi to find hotspot*.
+
+**It cannot switch your iPhone's hotspot on directly.** `CWInterface.associate` can only
 join a network that is already broadcasting. Waking a hotspot that is off is
 Instant Hotspot, which macOS drives over Bluetooth through private frameworks with
 no public API. The supported way to get that behaviour is:

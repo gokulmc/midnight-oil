@@ -30,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             toggleRequireAdapter: { Preferences.shared.requireAdapter.toggle() },
             toggleReleaseWhenOffline: { Preferences.shared.releaseWhenOffline.toggle() },
             setNetworkSleep: { Preferences.shared.networkSleepMinutes = $0 },
+            toggleNudgeRadio: { Preferences.shared.nudgeWiFiRadio.toggle() },
             setHotspot: { [weak self] in self?.promptForHotspot() },
             toggleLaunchAtLogin: { [weak self] in self?.toggleLaunchAtLogin() },
             runSetup: { [weak self] in self?.showSetupInstructions() },

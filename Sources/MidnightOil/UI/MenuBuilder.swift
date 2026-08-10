@@ -12,6 +12,7 @@ final class MenuBuilder {
         var toggleRequireAdapter: () -> Void
         var toggleReleaseWhenOffline: () -> Void
         var setNetworkSleep: (Int) -> Void
+        var toggleNudgeRadio: () -> Void
         var setHotspot: () -> Void
         var toggleLaunchAtLogin: () -> Void
         var runSetup: () -> Void
@@ -94,6 +95,11 @@ final class MenuBuilder {
         let hotspotItem = item(hotspotTitle, actions.setHotspot)
         hotspotItem.image = symbol("personalhotspot")
         menu.addItem(hotspotItem)
+
+        let nudge = item("Cycle Wi-Fi to find hotspot", actions.toggleNudgeRadio)
+        nudge.state = prefs.nudgeWiFiRadio ? .on : .off
+        nudge.image = symbol("antenna.radiowaves.left.and.right")
+        menu.addItem(nudge)
 
         let login = item("Launch at Login", actions.toggleLaunchAtLogin)
         login.state = launchAtLogin ? .on : .off
