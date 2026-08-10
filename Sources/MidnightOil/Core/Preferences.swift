@@ -1,0 +1,84 @@
+import Foundation
+
+/// UserDefaults-backed settings. Defaults chosen from the Phase 0 measurements:
+/// lid-closed drain was 0.27 %/min (~6h from full), so a 25% floor still leaves
+/// roughly 90 minutes of runway after the guard fires.
+final class Preferences {
+    static let shared = Preferences()
+    private let d = UserDefaults.standard
+
+    private enum Key {
+        static let batteryFloor = "batteryFloor"
+        static let requireAdapter = "requireAdapter"
+        static let autoOffMinutes = "autoOffMinutes"     // 0 == never
+        static let releaseWhenClaudeIdle = "releaseWhenClaudeIdle"
+        static let claudeIdleMinutes = "claudeIdleMinutes"
+        static let releaseWhenOffline = "releaseWhenOffline"
+        static let networkGraceMinutes = "networkGraceMinutes"
+        static let autoJoinHotspot = "autoJoinHotspot"
+        static let hotspotSSID = "hotspotSSID"
+    }
+
+    private init() {
+        d.register(defaults: [
+            Key.batteryFloor: 25,
+            Key.requireAdapter: false,
+            Key.autoOffMinutes: 0,
+            Key.releaseWhenClaudeIdle: true,
+            Key.claudeIdleMinutes: 15,
+            Key.releaseWhenOffline: true,
+            // 5 min sits under the ~10 min offline window after which a Claude
+            // session exits anyway — past that, staying awake achieves nothing
+            // and only burns battery.
+            Key.networkGraceMinutes: 5,
+            Key.autoJoinHotspot: true,
+        ])
+    }
+
+    var batteryFloor: Int {
+        get { d.integer(forKey: Key.batteryFloor) }
+        set { d.set(newValue, forKey: Key.batteryFloor) }
+    }
+
+    var requireAdapter: Bool {
+        get { d.bool(forKey: Key.requireAdapter) }
+        set { d.set(newValue, forKey: Key.requireAdapter) }
+    }
+
+    /// 0 means no timer.
+    var autoOffMinutes: Int {
+        get { d.integer(forKey: Key.autoOffMinutes) }
+        set { d.set(newValue, forKey: Key.autoOffMinutes) }
+    }
+
+    var releaseWhenClaudeIdle: Bool {
+        get { d.bool(forKey: Key.releaseWhenClaudeIdle) }
+        set { d.set(newValue, forKey: Key.releaseWhenClaudeIdle) }
+    }
+
+    var claudeIdleMinutes: Int {
+        get { d.integer(forKey: Key.claudeIdleMinutes) }
+        set { d.set(newValue, forKey: Key.claudeIdleMinutes) }
+    }
+
+    var releaseWhenOffline: Bool {
+        get { d.bool(forKey: Key.releaseWhenOffline) }
+        set { d.set(newValue, forKey: Key.releaseWhenOffline) }
+    }
+
+    var networkGraceMinutes: Int {
+        get { d.integer(forKey: Key.networkGraceMinutes) }
+        set { d.set(newValue, forKey: Key.networkGraceMinutes) }
+    }
+
+    var autoJoinHotspot: Bool {
+        get { d.bool(forKey: Key.autoJoinHotspot) }
+        set { d.set(newValue, forKey: Key.autoJoinHotspot) }
+    }
+
+    /// Password lives in the Keychain (HotspotJoiner), never here.
+    var hotspotSSID: String? {
+        get { d.string(forKey: Key.hotspotSSID) }
+        set { d.set(newValue, forKey: Key.hotspotSSID) }
+    }
+}

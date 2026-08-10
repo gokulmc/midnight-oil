@@ -1,0 +1,204 @@
+import AppKit
+import CoreLocation
+import ServiceManagement
+import UserNotifications
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private var statusItem: NSStatusItem!
+    private var engine: GuardEngine!
+    private var builder: MenuBuilder!
+    private let hold = SleepHold()
+    /// Held only so the authorization prompt has a live delegate to talk to.
+    private let locationManager = CLLocationManager()
+    private var state = GuardEngine.State()
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        engine = GuardEngine(hold: hold,
+                             power: PowerMonitor(),
+                             thermal: ThermalMonitor(),
+                             claude: ClaudeSessionsWatcher(),
+                             network: NetworkMonitor())
+
+        builder = MenuBuilder(actions: .init(
+            toggleHold: { [weak self] in
+                guard let self else { return }
+                self.engine.setHolding(!self.state.isHolding)
+            },
+            setAutoOff: { Preferences.shared.autoOffMinutes = $0 },
+            setBatteryFloor: { Preferences.shared.batteryFloor = $0 },
+            toggleRequireAdapter: { Preferences.shared.requireAdapter.toggle() },
+            toggleReleaseWhenOffline: { Preferences.shared.releaseWhenOffline.toggle() },
+            setHotspot: { [weak self] in self?.promptForHotspot() },
+            toggleLaunchAtLogin: { [weak self] in self?.toggleLaunchAtLogin() },
+            runSetup: { [weak self] in self?.showSetupInstructions() },
+            quit: { NSApp.terminate(nil) }
+        ))
+
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.menu = NSMenu()
+        statusItem.menu?.delegate = self
+
+        engine.onStateChange = { [weak self] in
+            self?.state = $0
+            self?.updateIcon($0)
+        }
+        engine.onGuardRelease = { [weak self] in self?.notify($0.userFacingText) }
+        engine.onGuardResume = { [weak self] in self?.notify($0.resumeText) }
+        engine.start()
+
+        requestNotificationPermission()
+        updateIcon(state)
+    }
+
+    func applicationWillTerminate(_ note: Notification) {
+        // Never leave the flag set behind us — the LaunchAgent is the backstop,
+        // but a clean quit should not need it.
+        engine.releaseForQuit()
+        engine.stop()
+    }
+
+    // MARK: - Menu
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        engine.refreshAuthorization()
+        let fresh = builder.build(state, launchAtLogin: isLaunchAtLoginEnabled)
+        menu.removeAllItems()
+        for item in fresh.items {
+            fresh.removeItem(item)
+            menu.addItem(item)
+        }
+    }
+
+    private func updateIcon(_ s: GuardEngine.State) {
+        guard let button = statusItem.button else { return }
+        let name = s.isHolding ? "lamp.desk.fill" : "lamp.desk"
+        let description = s.isHolding ? "Midnight Oil: holding awake" : "Midnight Oil: sleep normal"
+        let image = NSImage(systemSymbolName: name, accessibilityDescription: description)
+        image?.isTemplate = true
+        button.image = image
+        button.appearsDisabled = !s.authorized
+    }
+
+    // MARK: - Login item
+
+    private var isLaunchAtLoginEnabled: Bool {
+        SMAppService.mainApp.status == .enabled
+    }
+
+    private func toggleLaunchAtLogin() {
+        do {
+            if isLaunchAtLoginEnabled { try SMAppService.mainApp.unregister() }
+            else { try SMAppService.mainApp.register() }
+        } catch {
+            present(title: "Couldn't change Launch at Login", body: error.localizedDescription)
+        }
+    }
+
+    // MARK: - Notifications
+
+    private var notificationsAvailable: Bool { Bundle.main.bundleIdentifier != nil }
+
+    private func requestNotificationPermission() {
+        guard notificationsAvailable else { return }
+        UNUserNotificationCenter.current()
+            .requestAuthorization(options: [.alert]) { _, _ in }
+    }
+
+    /// A guard released the hold while nobody was watching — say so, or the user
+    /// discovers it only when their Mac has silently gone to sleep.
+    private func notify(_ message: String) {
+        guard notificationsAvailable else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "Midnight Oil"
+        content.body = message
+        let req = UNNotificationRequest(identifier: UUID().uuidString,
+                                        content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req)
+    }
+
+    /// SSID + password in one sheet. Uses NSAlert accessory views rather than a
+    /// custom window — same reasoning as the stock NSMenu.
+    private func promptForHotspot() {
+        let alert = NSAlert()
+        alert.messageText = "Hotspot to rejoin"
+        alert.informativeText = """
+        If Wi-Fi drops, Midnight Oil will try to rejoin this network.
+
+        This only works if the hotspot is already broadcasting — it cannot switch \
+        your iPhone's hotspot on. For that, turn on Auto-Join Hotspot in \
+        System Settings > Wi-Fi.
+        """
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        if Preferences.shared.hotspotSSID != nil {
+            alert.addButton(withTitle: "Forget")
+        }
+
+        let ssidField = NSTextField(frame: NSRect(x: 0, y: 30, width: 260, height: 24))
+        ssidField.placeholderString = "Network name (SSID)"
+        ssidField.stringValue = Preferences.shared.hotspotSSID ?? ""
+        let passField = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        passField.placeholderString = "Password"
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 260, height: 54))
+        container.addSubview(ssidField)
+        container.addSubview(passField)
+        alert.accessoryView = container
+        alert.window.initialFirstResponder = ssidField
+
+        let response = alert.runModal()
+        let joiner = HotspotJoiner()
+
+        switch response {
+        case .alertFirstButtonReturn:
+            let ssid = ssidField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !ssid.isEmpty else { return }
+            Preferences.shared.hotspotSSID = ssid
+            // macOS gates Wi-Fi scanning behind Location. Ask now, at the moment
+            // the user opts into the feature, rather than at every launch.
+            if CLLocationManager().authorizationStatus == .notDetermined {
+                locationManager.requestWhenInUseAuthorization()
+            }
+            if !passField.stringValue.isEmpty,
+               !joiner.savePassword(passField.stringValue, ssid: ssid) {
+                present(title: "Couldn't save the password",
+                        body: "The Keychain rejected the item. The network name was saved, but joining will fail without a password.")
+            }
+        case .alertThirdButtonReturn:
+            if let old = Preferences.shared.hotspotSSID { joiner.deletePassword(ssid: old) }
+            Preferences.shared.hotspotSSID = nil
+        default:
+            break
+        }
+    }
+
+    private func showSetupInstructions() {
+        present(
+            title: "One-time setup needed",
+            body: """
+            Midnight Oil needs permission to change the system sleep setting, \
+            which requires administrator rights.
+
+            Run this once in Terminal:
+
+            sudo \(setupScriptPath)
+
+            It installs a sudoers rule limited to exactly three pmset commands.
+            """
+        )
+    }
+
+    private var setupScriptPath: String {
+        let repo = NSHomeDirectory() + "/midnight-oil/scripts/install-sudoers.sh"
+        return repo
+    }
+
+    private func present(title: String, body: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = body
+        alert.alertStyle = .informational
+        alert.runModal()
+    }
+}

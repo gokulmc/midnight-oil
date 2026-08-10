@@ -1,0 +1,237 @@
+// Stock NSMenu only — no NSPopover, no custom views. Rebuilt on menuWillOpen so
+// battery and session counts are always current when you actually look at them.
+
+import AppKit
+
+@MainActor
+final class MenuBuilder {
+    struct Actions {
+        var toggleHold: () -> Void
+        var setAutoOff: (Int) -> Void
+        var setBatteryFloor: (Int) -> Void
+        var toggleRequireAdapter: () -> Void
+        var toggleReleaseWhenOffline: () -> Void
+        var setHotspot: () -> Void
+        var toggleLaunchAtLogin: () -> Void
+        var runSetup: () -> Void
+        var quit: () -> Void
+    }
+
+    private let actions: Actions
+    private let prefs = Preferences.shared
+
+    init(actions: Actions) { self.actions = actions }
+
+    func build(_ state: GuardEngine.State, launchAtLogin: Bool) -> NSMenu {
+        let menu = NSMenu()
+
+        menu.addItem(header(state))
+
+        if !state.authorized {
+            menu.addItem(.separator())
+            let setup = NSMenuItem(title: "Grant permission…",
+                                   action: #selector(Target.run), keyEquivalent: "")
+            setup.target = Target.shared
+            setup.representedObject = actions.runSetup
+            setup.image = symbol("lock.shield.fill", .systemRed)
+            menu.addItem(setup)
+            menu.addItem(disabled("Run scripts/install-sudoers.sh once"))
+        }
+
+        if let err = state.lastError {
+            menu.addItem(.separator())
+            let e = disabled(err)
+            e.image = symbol("exclamationmark.triangle.fill", .systemOrange)
+            menu.addItem(e)
+        }
+
+        menu.addItem(.separator())
+
+        let toggle = item("Keep Awake with Lid Closed", actions.toggleHold)
+        toggle.state = state.isHolding ? .on : .off
+        toggle.isEnabled = state.authorized
+        toggle.image = symbol("lamp.desk")
+        menu.addItem(toggle)
+
+        menu.addItem(autoOffMenu())
+
+        menu.addItem(.separator())
+        menu.addItem(sessionsMenu(state.sessions))
+
+        let batt = disabled(batteryLine(state.power))
+        batt.image = batteryIcon(state.power)
+        menu.addItem(batt)
+
+        let therm = disabled("Thermal: \(state.thermal.label)")
+        therm.image = state.thermal >= .serious
+            ? symbol("thermometer.high", .systemRed)
+            : symbol("thermometer.medium", .secondaryLabelColor)
+        menu.addItem(therm)
+
+        let net = disabled(networkLine(state.network))
+        net.image = state.network.isOnline
+            ? symbol(state.network.isExpensive ? "personalhotspot" : "wifi", .systemGreen)
+            : symbol("wifi.slash", .systemRed)
+        menu.addItem(net)
+
+        menu.addItem(.separator())
+
+        let adapter = item("Require power adapter", actions.toggleRequireAdapter)
+        adapter.state = prefs.requireAdapter ? .on : .off
+        adapter.image = symbol("powerplug.fill")
+        menu.addItem(adapter)
+
+        menu.addItem(batteryFloorMenu())
+
+        let offline = item("Sleep if network is lost", actions.toggleReleaseWhenOffline)
+        offline.state = prefs.releaseWhenOffline ? .on : .off
+        offline.image = symbol("wifi.slash")
+        menu.addItem(offline)
+
+        let hotspotTitle = prefs.hotspotSSID.map { "Hotspot: \($0)…" } ?? "Set hotspot…"
+        let hotspotItem = item(hotspotTitle, actions.setHotspot)
+        hotspotItem.image = symbol("personalhotspot")
+        menu.addItem(hotspotItem)
+
+        let login = item("Launch at Login", actions.toggleLaunchAtLogin)
+        login.state = launchAtLogin ? .on : .off
+        login.image = symbol("power.circle.fill")
+        menu.addItem(login)
+
+        menu.addItem(.separator())
+        let quit = item("Quit Midnight Oil", actions.quit, key: "q")
+        quit.image = symbol("xmark.circle.fill")
+        menu.addItem(quit)
+
+        return menu
+    }
+
+    // MARK: - Sections
+
+    private func header(_ s: GuardEngine.State) -> NSMenuItem {
+        let text: String
+        let icon: NSImage?
+        if s.isHolding {
+            let held = s.heldDuration.map { " · \(Self.duration($0)) held" } ?? ""
+            text = "Lid-close: Awake\(held)"
+            icon = symbol("lamp.desk.fill", .systemGreen)
+        } else if let parked = s.parked {
+            // Parked, not off — it will re-arm itself, and saying so is the whole
+            // difference between "waiting" and "you need to do something".
+            text = parked.waitingText
+            icon = symbol("pause.circle.fill", .systemOrange)
+        } else if let r = s.lastRelease, r != .userToggle {
+            text = r.userFacingText
+            icon = symbol("moon.zzz.fill", .secondaryLabelColor)
+        } else {
+            text = "Lid-close: Sleeps"
+            icon = symbol("moon.zzz.fill", .secondaryLabelColor)
+        }
+        let i = disabled(text)
+        i.image = icon
+        return i
+    }
+
+    private func autoOffMenu() -> NSMenuItem {
+        let parent = NSMenuItem(title: "Auto-off after", action: nil, keyEquivalent: "")
+        parent.image = symbol("timer")
+        let sub = NSMenu()
+        for (label, minutes) in [("Never", 0), ("1 hour", 60), ("4 hours", 240)] {
+            let i = item(label, { [actions] in actions.setAutoOff(minutes) })
+            i.state = prefs.autoOffMinutes == minutes ? .on : .off
+            sub.addItem(i)
+        }
+        parent.submenu = sub
+        return parent
+    }
+
+    private func batteryFloorMenu() -> NSMenuItem {
+        let parent = NSMenuItem(title: "Battery floor", action: nil, keyEquivalent: "")
+        parent.image = symbol("battery.25")
+        let sub = NSMenu()
+        for pct in [20, 25, 30, 40] {
+            let i = item("\(pct)%", { [actions] in actions.setBatteryFloor(pct) })
+            i.state = prefs.batteryFloor == pct ? .on : .off
+            sub.addItem(i)
+        }
+        parent.submenu = sub
+        return parent
+    }
+
+    private func sessionsMenu(_ sessions: [ClaudeSession]) -> NSMenuItem {
+        let parent = NSMenuItem(title: "Claude sessions (\(sessions.count))",
+                                action: nil, keyEquivalent: "")
+        parent.image = symbol("terminal.fill",
+                              sessions.isEmpty ? .systemOrange : .secondaryLabelColor)
+        guard !sessions.isEmpty else { return parent }
+        let sub = NSMenu()
+        for s in sessions {
+            sub.addItem(disabled("\(s.name)  ·  \(s.displayPath)"))
+        }
+        parent.submenu = sub
+        return parent
+    }
+
+    /// Mirrors the actual charge so the row is scannable without reading it.
+    private func batteryIcon(_ p: PowerState) -> NSImage? {
+        if p.onAC { return symbol("battery.100.bolt", .systemGreen) }
+        if p.percent >= 0 && p.percent <= prefs.batteryFloor {
+            return symbol("battery.25", .systemRed)
+        }
+        return symbol(p.percent >= 50 ? "battery.75" : "battery.25", .secondaryLabelColor)
+    }
+
+    private func networkLine(_ n: NetworkState) -> String {
+        n.isOnline ? "Network: \(n.interface)" : "Network: offline"
+    }
+
+    private func batteryLine(_ p: PowerState) -> String {
+        guard p.percent >= 0 else { return "Battery: unknown" }
+        let suffix = p.onAC ? (p.isCharging ? "charging" : "on adapter") : "on battery"
+        return "Battery \(p.percent)% · \(suffix)"
+    }
+
+    // MARK: - Item helpers
+
+    /// Template images track dark mode and the blue highlight automatically.
+    /// Status rows pass an explicit colour instead, because "is this good or bad"
+    /// should be readable without parsing the words.
+    private func symbol(_ name: String, _ color: NSColor? = nil) -> NSImage? {
+        let base = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+        guard let img = NSImage(systemSymbolName: name, accessibilityDescription: nil) else { return nil }
+        if let color {
+            return img.withSymbolConfiguration(base.applying(.init(paletteColors: [color])))
+        }
+        let templated = img.withSymbolConfiguration(base)
+        templated?.isTemplate = true
+        return templated
+    }
+
+    private func item(_ title: String, _ handler: @escaping () -> Void, key: String = "") -> NSMenuItem {
+        let i = NSMenuItem(title: title, action: #selector(Target.run), keyEquivalent: key)
+        i.target = Target.shared
+        i.representedObject = handler
+        return i
+    }
+
+    private func disabled(_ title: String) -> NSMenuItem {
+        let i = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        i.isEnabled = false
+        return i
+    }
+
+    static func duration(_ t: TimeInterval) -> String {
+        let total = Int(t)
+        let h = total / 3600, m = (total % 3600) / 60
+        return h > 0 ? "\(h)h \(m)m" : "\(m)m"
+    }
+
+    /// NSMenuItem needs an ObjC target; this trampolines to the stored closure so
+    /// the builder can stay a plain value-shuffling type.
+    @objc final class Target: NSObject {
+        static let shared = Target()
+        @objc func run(_ sender: NSMenuItem) {
+            (sender.representedObject as? () -> Void)?()
+        }
+    }
+}

@@ -1,0 +1,13 @@
+# SwiftPM build products
+.build/
+*.xcodeproj
+
+# Assembled app bundle — produced by build.sh
+Midnight Oil.app/
+
+# Icon artefacts — build.sh regenerates these from Tools/make-icon.swift,
+# so a fresh clone needs neither.
+AppIcon.icns
+AppIcon.iconset/
+
+.DS_Store
