@@ -1,35 +1,69 @@
 # Midnight Oil
 
-A macOS menu bar app that keeps a MacBook awake with the lid closed, so Claude
-Code Remote Control sessions stay reachable from your phone — with guards so a
-laptop in a bag can't quietly drain itself to zero.
+**Close your MacBook. Keep working from your phone.**
 
-Menu bar only (`LSUIElement`), stock `NSMenu`, no Dock icon.
+A macOS menu bar app that keeps a MacBook awake with the lid shut, so
+[Claude Code Remote Control](https://code.claude.com/docs/en/remote-control)
+sessions stay reachable — with guards so a laptop in a bag can't quietly drain
+itself flat.
 
-## Why the flag, and not a caffeinate-style assertion
+Menu bar only. Stock `NSMenu`, no Dock icon, no dependencies.
 
-`caffeinate` and IOKit power assertions **cannot** defeat clamshell sleep. When
-the lid closes without external power + display + input, macOS sleeps
-regardless of any assertion held by a userspace process. The only thing that
-holds is the kernel flag:
+---
+
+## The problem
+
+Close the lid and every Remote Control session shows **Disconnected**. The Mac
+isn't crashing and the network is fine — `powerd` names the cause itself:
+
+```
+Entering Sleep state due to 'Clamshell Sleep': Using Batt (Charge:92%)
+```
+
+The Claude process isn't disconnected so much as **frozen mid-execution**. macOS
+even keeps the TCP socket nominally alive (`TCPKeepAlive=active`), which is why
+the phone shows a session that cannot answer.
+
+## Why `caffeinate` can't fix it
+
+This is the part most guides get wrong. `caffeinate` and IOKit power assertions
+**cannot** defeat clamshell sleep. Apple's clamshell mode requires an external
+display, power, and an input device; with only the built-in screen, closing the
+lid sleeps the machine regardless of any assertion a userspace process holds.
+
+Measured on the development machine rather than taken on faith: an unrelated app
+held a `PreventUserIdleSystemSleep` assertion continuously for **12h23m**, and the
+Mac still slept three times inside that window — the exact assertion type
+`caffeinate -dimsu` creates.
+
+The only thing that works is the kernel flag:
 
 ```
 sudo pmset -a disablesleep 1
 ```
 
-That is system-wide, needs root, and survives the app that set it — which
+That flag is system-wide, needs root, and **outlives the app that set it** — which
 drives most of the design below.
+
+---
 
 ## Install
 
 ```bash
-./build.sh                    # builds + signs "Midnight Oil.app"
-sudo scripts/install-sudoers.sh
+git clone https://github.com/gokulmc/midnight-oil.git
+cd midnight-oil
+./build.sh                        # builds + code-signs "Midnight Oil.app"
+sudo scripts/install-sudoers.sh   # one-time privilege grant
 open "Midnight Oil.app"
 ```
 
-`install-sudoers.sh` grants passwordless sudo for **exactly three literal
-commands**, no wildcards:
+Requires macOS 14+ and Swift 6. `build.sh` regenerates the app icon, so a fresh
+clone needs no binary assets.
+
+### The privilege grant
+
+`install-sudoers.sh` writes a `sudoers.d` drop-in permitting **exactly three
+literal commands**, no wildcards:
 
 ```
 /usr/bin/pmset -a disablesleep 1
@@ -38,172 +72,173 @@ commands**, no wildcards:
 ```
 
 It validates with `visudo -cf` before installing — a malformed sudoers file can
-lock you out of sudo entirely. It also refuses to run if `/etc/sudoers` has no
-`includedir` directive, since the drop-in would be silently ignored.
+lock you out of `sudo` entirely — and refuses to run if `/etc/sudoers` lacks an
+`includedir` directive, since the drop-in would otherwise be silently ignored.
 
 Verified narrow: `sudo -n pmset -a disablesleep 2` is refused.
 
+Undo everything with `sudo scripts/uninstall.sh`.
+
+---
+
+## Usage
+
+Click the lamp in the menu bar and switch on **Keep Awake with Lid Closed**. The
+header states the current mode:
+
+| Header | Meaning |
+|---|---|
+| **Lid-close: Awake** · 3h 12m held | holding — closing the lid won't sleep it |
+| **Paused — waiting for power** | a guard tripped; it will re-arm itself |
+| **Lid-close: Sleeps** | off — normal macOS behaviour |
+
 ## Guards
 
-The hold is released automatically when any of these trip:
+The whole point. The hold releases automatically when any of these trip:
 
-| Guard | Default |
-|---|---|
-| Battery floor | 25% |
-| Sustained thermal pressure | `serious`+ for 60s |
-| Require power adapter | off |
-| Auto-off timer | never |
-| No live Claude sessions | after 15 min |
-| No network | releases at 5 min, sleeps at 30 min |
+| Guard | Default | Rationale |
+|---|---|---|
+| Battery floor | 25% | macOS's own floor is **1%**, far too late to protect anything |
+| Sustained thermal pressure | `serious`+ for 60s | this machine logged a *Dark Wake Thermal Emergency* while closed on AC |
+| No network | release 5 min, sleep 30 min | an unreachable Mac has nothing to stay awake for |
+| No live Claude sessions | 15 min | nothing worth burning battery for |
+| Require power adapter | off | opt-in strictness for the bag case |
+| Auto-off timer | never | belt and braces |
 
-Guards that trip because a condition changed will **re-arm themselves** when it
-clears ("parked"). The auto-off timer and a manual toggle-off do not — they
-have no condition to clear.
+Guards that trip on a *condition* re-arm themselves when it clears — the menu
+shows "Paused — waiting for…" meanwhile. The auto-off timer and a manual
+switch-off do not: those have no condition to clear, and an explicit "off" should
+stay off.
+
+The thermal guard requires **60 seconds of sustained** pressure, so a spike during
+a compile doesn't drop the hold mid-task.
+
+---
 
 ## Two findings that shaped the design
 
-**1. Clearing the flag does not put a closed-lid Mac to sleep.**
-Clamshell sleep is evaluated at the lid-close *event*. Clearing `SleepDisabled`
-while the lid is already shut only re-arms it for the *next* close. Measured:
-the flag was cleared at 08:42:42 and the Mac was still awake, lid shut, at
-08:50 — over 8 minutes later, on battery.
+**1. Clearing the flag does not sleep a closed-lid Mac.**
 
-This made the guards decorative as originally written: hit the battery floor in
-a bag, "release", and keep draining to zero. Hence `SleepHold.forceSleepNow()`,
-which actively sleeps the machine — but only when the lid is closed, so a guard
-firing at your desk doesn't sleep a Mac you're looking at.
+Clamshell sleep is evaluated at the lid-close *event*. Clearing `SleepDisabled`
+while the lid is already shut only re-arms it for the *next* close. Measured: the
+flag was cleared at 08:42:42 and the Mac was still awake, lid shut, at 08:50 —
+over eight minutes later, on battery.
+
+This made every guard decorative as originally written: hit the battery floor in a
+bag, "release", and keep draining to zero. Hence `SleepHold.forceSleepNow()`,
+which actively sleeps the machine — but **only when the lid is closed**, so a
+guard tripping at your desk never sleeps a Mac you're looking at.
 
 Verified: guard fired at 14:44:03 with the lid shut, machine asleep by 14:44:10.
 
 **2. Battery percentage is a re-estimating gauge, not a clock.**
-Observed 62% → 61% take 2.5 minutes, then 61% → 60% take **16 seconds**. Don't
-use battery percentage to time anything.
+
+Observed 62% → 61% take 2.5 minutes, then 61% → 60% take **16 seconds**. Never use
+battery percentage to time anything.
 
 Lid-closed drain measured between **0.27 and 0.57 %/min** depending on session
-load — roughly 3–6 hours from full. Treat it as a range.
+load — roughly 3–6 hours from full. Treat it as a range, not a number.
 
-## Network resilience, and what it cannot do
+---
+
+## Network resilience
 
 An awake Mac with no network is **worse** than a sleeping one: a Claude session
-offline for more than ~10 minutes exits anyway, so the hold would be burning
-battery to keep something unreachable alive. Hence the network guard — it releases
-after 5 minutes offline and re-arms when connectivity returns.
-
-If you set a hotspot (menu ▸ *Set hotspot…*), the app will try to rejoin it 45
-seconds into an outage, with exponential backoff from 30s up to 10 minutes. The
-SSID goes in `UserDefaults`; the password goes in the Keychain
-(`kSecAttrAccessibleAfterFirstUnlock`, so it works with the screen locked).
-
-### Why retrying the scan alone can't work — and what does
-
-`scanForNetworks` only finds networks that are **transmitting**. An idle Personal
-Hotspot broadcasts no beacon, so it is not on the air to be found; it is visible
-only over Bluetooth, via Instant Hotspot. Retrying the scan a thousand times finds
-nothing.
-
-The app therefore escalates. macOS re-runs its own auto-join — including the
-Instant Hotspot trigger — when the Wi-Fi radio comes up, so during an outage the
-app cycles the radio (at most every 5 minutes, and only while already offline, so
-there is no working connection to lose). Wi-Fi power needs no admin rights.
-
-Evidence this works, measured 2026-08-10: on all three occasions the radio was
-powered back on while offline, the Mac landed on `172.20.10.3` — the iPhone
-hotspot — within ~5 seconds.
-
-Disable it with menu ▸ *Cycle Wi-Fi to find hotspot*.
-
-**It cannot switch your iPhone's hotspot on directly.** `CWInterface.associate` can only
-join a network that is already broadcasting. Waking a hotspot that is off is
-Instant Hotspot, which macOS drives over Bluetooth through private frameworks with
-no public API. The supported way to get that behaviour is:
-
-> System Settings ▸ Wi-Fi ▸ **Auto-Join Hotspot: Automatically**
-
-Turn that on. It covers the case this app structurally cannot, and the two compose
-fine — macOS wakes the hotspot, this app notices connectivity returned and re-arms.
-
-**Detection never uses SSID, deliberately.** Measured 2026-08-10: with the Mac
-demonstrably online via an iPhone hotspot (`en0 = 172.20.10.3`), both
-`networksetup -getairportnetwork` and `system_profiler` reported no or redacted
-network, because macOS 14+ gates SSID reads behind Location Services. Anything
-keyed off SSID would have declared an outage. `NWPathMonitor` has no such gate and
-needs no permission. Location is requested only if you configure a hotspot, since
-scanning does require it.
-
-## Crash safety
-
-`SleepDisabled` is system-wide and outlives the app, so a force-quit while
-holding would leave a Mac that never sleeps. `LaunchAgents/com.gokulmc.midnightoil.reset.plist`
-clears the flag at every login.
-
-Verified: `kill -9` left the flag set; the LaunchAgent cleared it.
-
-## Uninstall
-
-```bash
-sudo scripts/uninstall.sh
-```
-
-Clears the flag first, then removes the sudoers rule and the LaunchAgent.
-
-## Verified vs not
-
-Observed working: hold with the lid physically shut (via the app), force-sleep
-on guard release, battery-floor guard, adapter guard, guards correctly skipping
-force-sleep with the lid open, crash safety, sudoers scoping, session liveness
-filtering, notifications.
-
-The battery-floor guard has also fired unprompted in normal use (19% against a 25%
-floor), not only under test conditions.
-
-The **network guard** is verified end to end (2026-08-10). With Wi-Fi switched off:
-
-```
-15:01:12  hold=1  wifi=Off  ip=none          ← outage detected, hold RETAINED
-15:02:28  hold=0  wifi=Off  ip=none          ← released after 76s (60s grace + tick)
-15:02:48  hold=1  wifi=On   ip=172.20.10.3   ← re-armed 5s after connectivity returned
-```
-
-Retaining the hold for 76 seconds of confirmed outage is the point: an immediate
-release would let every transient blip sleep the machine. 53 continuous samples,
-no gaps, and no sleep event — force-sleep was correctly skipped because the lid
-was open.
-
-### Two-stage network policy
+offline for more than ~10 minutes exits anyway, so the hold burns battery to keep
+something unreachable alive. The policy is two-stage:
 
 | Offline for | Action |
 |---|---|
-| 45s | hotspot rejoin attempts begin (backoff capped at 5 min) |
-| 5 min (`networkGraceMinutes`) | hold released — **Mac does not sleep** |
-| 30 min (`networkSleepMinutes`) | Mac slept, lid must be shut |
+| 45s | hotspot rejoin attempts begin, backoff capped at 5 min |
+| on "not broadcasting" | **cycle the Wi-Fi radio** so macOS re-runs its own auto-join |
+| 5 min | hold released — Mac does **not** sleep; processes keep running |
+| 30 min | Mac slept (lid must be shut) |
 
-Stage one never sleeps the machine, so a blip cannot. But releasing the hold does
-not sleep a lid-shut Mac, so without stage two a bagged laptop would sit awake
-draining indefinitely after stage one. The 30-minute gap gives a running process
-time to finish and the hotspot time to reappear.
+Stage one never sleeps the machine, so a blip can't. Stage two exists because
+releasing the hold doesn't sleep a lid-shut Mac — without it a bagged laptop would
+sit awake draining after stage one.
 
 Stage two only fires when the app is parked on `.networkLost`, so it can **only
-sleep a Mac this app kept awake** — if you never enabled the hold, macOS is in
-charge and the app does not intervene. It refuses with the lid open, and latches
-only on success, so closing the lid later during the same outage still sleeps it.
+sleep a Mac this app kept awake**. If you never enabled the hold, macOS is in
+charge and the app doesn't intervene.
 
-**Stage one never force-sleeps, by choice.** Every other guard actively sleeps
-the Mac when it trips with the lid shut; `.networkLost` only clears the flag, so a
-network blip can never put the machine to sleep. The trade-off is explicit: since
-clearing the flag does not sleep a lid-shut Mac, losing the network no longer saves
-battery in a bag — the **battery floor guard is the backstop** there, and it does
-force sleep (observed: fired 14:44:03, asleep by 14:44:10).
+### It cannot switch your iPhone's hotspot on
 
-**Not yet observed:** the thermal dwell tripping (needs sustained `serious`
-pressure, hard to provoke on Apple Silicon), Launch at Login across a real login,
-flag persistence across a reboot, and the hotspot rejoin path — `CWInterface.associate` has still never executed,
-since powering the radio off makes scanning impossible. Whether it needs admin
-rights for a first-time join is therefore also unknown. Treat all of these as
-untested: the force-sleep defect existed precisely because that code had never run.
+`scanForNetworks` only finds networks that are **transmitting**. An idle Personal
+Hotspot broadcasts no beacon — it's reachable only over Bluetooth via Instant
+Hotspot, which has no public API. Retrying the scan can never work.
 
-## Regenerating the icon
+So the app escalates instead: macOS re-runs its own auto-join, *including* the
+Instant Hotspot trigger, when the Wi-Fi radio comes up. The app cycles the radio
+(at most every 5 minutes, only while already offline, no admin rights needed) and
+lets macOS do the part it can't.
 
-```bash
-swift Tools/make-icon.swift
-iconutil -c icns AppIcon.iconset
+For this to help, enable **System Settings ▸ Wi-Fi ▸ Auto-Join Hotspot:
+Automatically**.
+
+### Detection never uses SSID, deliberately
+
+With the Mac demonstrably online through an iPhone hotspot, both
+`networksetup -getairportnetwork` and `system_profiler` reported *no network* —
+macOS 14+ gates SSID reads behind Location Services. Anything keyed off SSID would
+have declared a false outage. `NWPathMonitor` has no such gate and needs no
+permission.
+
+---
+
+## Crash safety
+
+`SleepDisabled` is system-wide and outlives the app, so a force-quit while holding
+would leave a Mac that never sleeps. A `LaunchAgent` clears the flag at every
+login, so any orphaned hold self-heals.
+
+Verified: `kill -9` left the flag set; the LaunchAgent cleared it.
+
+---
+
+## Architecture
+
 ```
+Core/
+  SleepHold.swift      the only code that touches SleepDisabled; forces sleep
+  GuardEngine.swift    policy — when to let go, and when to re-arm
+  HotspotJoiner.swift  CoreWLAN rejoin + Keychain password + radio nudge
+  Contracts.swift      shared types; the monitors implement these protocols
+  Preferences.swift    UserDefaults, with each default's reasoning documented
+Monitors/
+  PowerMonitor.swift            IOKit power sources
+  ThermalMonitor.swift          thermalState with a 60s dwell
+  NetworkMonitor.swift          NWPathMonitor
+  ClaudeSessionsWatcher.swift   ~/.claude/sessions/*.json, kill(pid,0) liveness
+UI/
+  MenuBuilder.swift    stock NSMenu, SF Symbol icons
+  AppDelegate.swift    wiring, notifications, login item
+```
+
+`SleepHold` is the mechanism and `GuardEngine` is the policy — kept apart so the
+one privileged operation has a single owner.
+
+---
+
+## Verified vs not
+
+**Observed firing on real hardware:** the hold with the lid physically shut,
+force-sleep on guard release, the battery-floor guard (including one unprompted
+real-world trip at 19%), the adapter guard, the network guard's full cycle
+(76s grace → release → re-arm 5s after connectivity returned), crash safety,
+sudoers scoping, and session liveness filtering.
+
+**Not yet observed:** the thermal dwell tripping, Launch at Login across a real
+login, flag persistence across a reboot, the 30-minute prolonged-outage sleep, the
+app performing its own radio nudge, and the CoreWLAN rejoin — `associate()` has
+never executed.
+
+The distinction is kept deliberately. The force-sleep defect above existed
+*precisely because* that code had never run, and nothing here is claimed to work
+on the strength of having been written.
+
+---
+
+## Licence
+
+MIT.
