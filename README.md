@@ -54,7 +54,7 @@ The hold is released automatically when any of these trip:
 | Require power adapter | off |
 | Auto-off timer | never |
 | No live Claude sessions | after 15 min |
-| No network | after 5 min |
+| No network | after 5 min (releases only — never force-sleeps) |
 
 Guards that trip because a condition changed will **re-arm themselves** when it
 clears ("parked"). The auto-off timer and a manual toggle-off do not — they
@@ -151,10 +151,16 @@ release would let every transient blip sleep the machine. 53 continuous samples,
 no gaps, and no sleep event — force-sleep was correctly skipped because the lid
 was open.
 
+**Network loss never force-sleeps, by choice.** Every other guard actively sleeps
+the Mac when it trips with the lid shut; `.networkLost` only clears the flag, so a
+network blip can never put the machine to sleep. The trade-off is explicit: since
+clearing the flag does not sleep a lid-shut Mac, losing the network no longer saves
+battery in a bag — the **battery floor guard is the backstop** there, and it does
+force sleep (observed: fired 14:44:03, asleep by 14:44:10).
+
 **Not yet observed:** the thermal dwell tripping (needs sustained `serious`
 pressure, hard to provoke on Apple Silicon), Launch at Login across a real login,
-flag persistence across a reboot, force-sleep on network loss with the lid *closed*,
-and the hotspot rejoin path — `CWInterface.associate` has still never executed,
+flag persistence across a reboot, and the hotspot rejoin path — `CWInterface.associate` has still never executed,
 since powering the radio off makes scanning impossible. Whether it needs admin
 rights for a first-time join is therefore also unknown. Treat all of these as
 untested: the force-sleep defect existed precisely because that code had never run.

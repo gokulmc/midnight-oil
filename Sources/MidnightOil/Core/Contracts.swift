@@ -122,11 +122,16 @@ enum ReleaseReason: Equatable {
     /// Guard-initiated releases happen when nobody is looking at the machine, so
     /// they must actually put it to sleep. A user flipping the switch at their
     /// desk must not have their Mac sleep out from under them.
+    ///
+    /// .networkLost is deliberately excluded: a network blip must never be able to
+    /// sleep the machine. The trade-off is explicit — because clearing the flag
+    /// does NOT sleep a lid-shut Mac (measured: still awake 8+ min after a
+    /// release), losing the network no longer saves battery in a bag. The battery
+    /// floor guard is the backstop for that case, and it does force sleep.
     var shouldForceSleep: Bool {
         switch self {
-        case .userToggle, .appQuitting: return false
-        case .batteryFloor, .thermal, .timerExpired, .adapterUnplugged, .claudeIdle,
-             .networkLost: return true
+        case .userToggle, .appQuitting, .networkLost: return false
+        case .batteryFloor, .thermal, .timerExpired, .adapterUnplugged, .claudeIdle: return true
         }
     }
 
@@ -138,7 +143,7 @@ enum ReleaseReason: Equatable {
         case .timerExpired:      return "Sleep restored — timer elapsed"
         case .adapterUnplugged:  return "Sleep restored — power adapter unplugged"
         case .claudeIdle:        return "Sleep restored — no Claude sessions left"
-        case .networkLost:       return "Sleep restored — no network, so nothing could reach this Mac"
+        case .networkLost:       return "Hold released — no network could reach this Mac. It will sleep at the next lid close."
         case .appQuitting:       return "Sleep restored — Midnight Oil quit"
         }
     }
