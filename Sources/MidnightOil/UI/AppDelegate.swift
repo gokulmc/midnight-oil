@@ -29,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             setBatteryFloor: { Preferences.shared.batteryFloor = $0 },
             toggleRequireAdapter: { Preferences.shared.requireAdapter.toggle() },
             toggleReleaseWhenOffline: { Preferences.shared.releaseWhenOffline.toggle() },
+            setNetworkSleep: { Preferences.shared.networkSleepMinutes = $0 },
             setHotspot: { [weak self] in self?.promptForHotspot() },
             toggleLaunchAtLogin: { [weak self] in self?.toggleLaunchAtLogin() },
             runSetup: { [weak self] in self?.showSetupInstructions() },
@@ -45,6 +46,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         engine.onGuardRelease = { [weak self] in self?.notify($0.userFacingText) }
         engine.onGuardResume = { [weak self] in self?.notify($0.resumeText) }
+        // Delivered on wake, since the Mac is asleep the moment this fires.
+        engine.onProlongedOutageSleep = { [weak self] mins in
+            self?.notify("Slept — no network for \(mins) minutes, so there was nothing to stay awake for")
+        }
         engine.start()
 
         requestNotificationPermission()

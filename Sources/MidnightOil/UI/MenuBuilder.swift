@@ -11,6 +11,7 @@ final class MenuBuilder {
         var setBatteryFloor: (Int) -> Void
         var toggleRequireAdapter: () -> Void
         var toggleReleaseWhenOffline: () -> Void
+        var setNetworkSleep: (Int) -> Void
         var setHotspot: () -> Void
         var toggleLaunchAtLogin: () -> Void
         var runSetup: () -> Void
@@ -87,6 +88,7 @@ final class MenuBuilder {
         offline.state = prefs.releaseWhenOffline ? .on : .off
         offline.image = symbol("wifi.slash")
         menu.addItem(offline)
+        menu.addItem(networkSleepMenu())
 
         let hotspotTitle = prefs.hotspotSSID.map { "Hotspot: \($0)…" } ?? "Set hotspot…"
         let hotspotItem = item(hotspotTitle, actions.setHotspot)
@@ -142,6 +144,21 @@ final class MenuBuilder {
             sub.addItem(i)
         }
         parent.submenu = sub
+        return parent
+    }
+
+    /// Stage two: how long an outage must last before the Mac is actually slept.
+    private func networkSleepMenu() -> NSMenuItem {
+        let parent = NSMenuItem(title: "…then sleep after", action: nil, keyEquivalent: "")
+        parent.image = symbol("moon.zzz.fill")
+        let sub = NSMenu()
+        for (label, minutes) in [("Never", 0), ("15 min", 15), ("30 min", 30), ("1 hour", 60)] {
+            let i = item(label, { [actions] in actions.setNetworkSleep(minutes) })
+            i.state = prefs.networkSleepMinutes == minutes ? .on : .off
+            sub.addItem(i)
+        }
+        parent.submenu = sub
+        parent.isEnabled = prefs.releaseWhenOffline
         return parent
     }
 

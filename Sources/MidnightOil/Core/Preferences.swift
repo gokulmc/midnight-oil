@@ -17,6 +17,7 @@ final class Preferences {
         static let networkGraceMinutes = "networkGraceMinutes"
         static let autoJoinHotspot = "autoJoinHotspot"
         static let hotspotSSID = "hotspotSSID"
+        static let networkSleepMinutes = "networkSleepMinutes"
     }
 
     private init() {
@@ -32,6 +33,10 @@ final class Preferences {
             // and only burns battery.
             Key.networkGraceMinutes: 5,
             Key.autoJoinHotspot: true,
+            // Stage two. Long enough that a running process can finish and the
+            // hotspot can come back on its own; short enough that a bagged Mac
+            // isn't draining all afternoon for nothing. 0 disables it.
+            Key.networkSleepMinutes: 30,
         ])
     }
 
@@ -74,6 +79,11 @@ final class Preferences {
     var autoJoinHotspot: Bool {
         get { d.bool(forKey: Key.autoJoinHotspot) }
         set { d.set(newValue, forKey: Key.autoJoinHotspot) }
+    }
+
+    var networkSleepMinutes: Int {
+        get { d.integer(forKey: Key.networkSleepMinutes) }
+        set { d.set(newValue, forKey: Key.networkSleepMinutes) }
     }
 
     /// Password lives in the Keychain (HotspotJoiner), never here.

@@ -85,6 +85,18 @@ final class SleepHold {
         }
     }
 
+    /// Sleep the machine now, independent of whether we're holding.
+    ///
+    /// Needed because releasing the hold does not sleep a lid-shut Mac, so a Mac
+    /// we woke can sit there awake after a guard has let go. Refuses when the lid
+    /// is open: that means someone is present, and macOS's own idle rules apply.
+    @discardableResult
+    func sleepIfLidClosed() -> Bool {
+        guard Self.isLidClosed() else { return false }
+        forceSleepNow()
+        return true
+    }
+
     /// Best effort — never throws. If we've already cleared the flag, failing to
     /// force sleep degrades to "machine stays awake", not to a stuck hold.
     private func forceSleepNow() {

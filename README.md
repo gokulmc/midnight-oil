@@ -54,7 +54,7 @@ The hold is released automatically when any of these trip:
 | Require power adapter | off |
 | Auto-off timer | never |
 | No live Claude sessions | after 15 min |
-| No network | after 5 min (releases only — never force-sleeps) |
+| No network | releases at 5 min, sleeps at 30 min |
 
 Guards that trip because a condition changed will **re-arm themselves** when it
 clears ("parked"). The auto-off timer and a manual toggle-off do not — they
@@ -151,7 +151,25 @@ release would let every transient blip sleep the machine. 53 continuous samples,
 no gaps, and no sleep event — force-sleep was correctly skipped because the lid
 was open.
 
-**Network loss never force-sleeps, by choice.** Every other guard actively sleeps
+### Two-stage network policy
+
+| Offline for | Action |
+|---|---|
+| 45s | hotspot rejoin attempts begin (backoff capped at 5 min) |
+| 5 min (`networkGraceMinutes`) | hold released — **Mac does not sleep** |
+| 30 min (`networkSleepMinutes`) | Mac slept, lid must be shut |
+
+Stage one never sleeps the machine, so a blip cannot. But releasing the hold does
+not sleep a lid-shut Mac, so without stage two a bagged laptop would sit awake
+draining indefinitely after stage one. The 30-minute gap gives a running process
+time to finish and the hotspot time to reappear.
+
+Stage two only fires when the app is parked on `.networkLost`, so it can **only
+sleep a Mac this app kept awake** — if you never enabled the hold, macOS is in
+charge and the app does not intervene. It refuses with the lid open, and latches
+only on success, so closing the lid later during the same outage still sleeps it.
+
+**Stage one never force-sleeps, by choice.** Every other guard actively sleeps
 the Mac when it trips with the lid shut; `.networkLost` only clears the flag, so a
 network blip can never put the machine to sleep. The trade-off is explicit: since
 clearing the flag does not sleep a lid-shut Mac, losing the network no longer saves

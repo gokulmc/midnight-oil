@@ -44,7 +44,9 @@ final class HotspotJoiner {
 
     var canAttemptNow: Bool {
         guard let last = lastAttempt else { return true }
-        let backoff = min(pow(2.0, Double(consecutiveFailures)) * 30, 600)   // 30s → 10 min
+        // Capped at 5 min so a 30-minute outage still gets ~10 attempts rather
+        // than giving up into 10-minute gaps — the hotspot may appear at any point.
+        let backoff = min(pow(2.0, Double(consecutiveFailures)) * 30, 300)   // 30s → 5 min
         return Date().timeIntervalSince(last) >= backoff
     }
 

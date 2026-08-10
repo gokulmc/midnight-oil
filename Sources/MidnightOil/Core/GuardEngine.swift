@@ -47,6 +47,8 @@ final class GuardEngine {
     private var tick: Timer?
     private var sessionsEmptySince: Date?
     private var offlineSince: Date?
+    /// One forced sleep per outage — not once per tick.
+    private var forcedSleepThisOutage = false
     /// Set when a guard let go. While non-nil the hold is "parked": it re-arms by
     /// itself once nothing is tripped. Cleared by an explicit user toggle, so
     /// turning it off by hand stays off.
@@ -58,6 +60,8 @@ final class GuardEngine {
     var onGuardRelease: ((ReleaseReason) -> Void)?
     /// The hold re-armed itself after the tripping condition cleared.
     var onGuardResume: ((ReleaseReason) -> Void)?
+    /// Stage two: slept the Mac after a prolonged outage.
+    var onProlongedOutageSleep: ((Int) -> Void)?
 
     init(hold: SleepHold,
          power: PowerMonitoring,
@@ -223,10 +227,43 @@ final class GuardEngine {
         guard !state.network.isOnline else {
             if offlineSince != nil { hotspot.resetBackoff() }
             offlineSince = nil
+            forcedSleepThisOutage = false
             return
         }
         offlineSince = offlineSince ?? Date()
         maybeAttemptHotspotJoin()
+        maybeSleepForProlongedOutage()
+    }
+
+    /// Stage two of the network policy.
+    ///
+    /// Stage one (.networkLost) deliberately does not force sleep, so a blip can
+    /// never sleep the Mac. But releasing the hold does NOT sleep a lid-shut
+    /// machine — clamshell sleep is evaluated at the lid-close event — so after
+    /// stage one a bagged Mac sits there awake, draining, indefinitely. Once the
+    /// network has been gone long enough that a running process has had time to
+    /// finish and the hotspot has had time to reappear, there is nothing left to
+    /// stay awake for.
+    ///
+    /// Scoped to suspendedBy == .networkLost on purpose: this must only ever sleep
+    /// a Mac that *we* kept awake. If the user never turned the hold on, macOS's
+    /// own power management is in charge and we have no business intervening.
+    private func maybeSleepForProlongedOutage() {
+        guard prefs.releaseWhenOffline,
+              prefs.networkSleepMinutes > 0,
+              !forcedSleepThisOutage,
+              suspendedBy == .networkLost,
+              let since = offlineSince else { return }
+
+        let offlineFor = Date().timeIntervalSince(since)
+        guard offlineFor >= Double(prefs.networkSleepMinutes) * 60 else { return }
+
+        // Returns false with the lid open — someone is present, so leave it alone.
+        // Not latched in that case, so closing the lid later still sleeps it.
+        if hold.sleepIfLidClosed() {
+            forcedSleepThisOutage = true
+            onProlongedOutageSleep?(Int(offlineFor / 60))
+        }
     }
 
     private func maybeAttemptHotspotJoin() {
