@@ -19,6 +19,9 @@ final class Preferences {
         static let hotspotSSID = "hotspotSSID"
         static let networkSleepMinutes = "networkSleepMinutes"
         static let nudgeWiFiRadio = "nudgeWiFiRadio"
+        static let ntfyEnabled = "ntfyEnabled"
+        static let ntfyTopic = "ntfyTopic"
+        static let ntfyIntervalMinutes = "ntfyIntervalMinutes"
     }
 
     private init() {
@@ -39,6 +42,8 @@ final class Preferences {
             // isn't draining all afternoon for nothing. 0 disables it.
             Key.networkSleepMinutes: 30,
             Key.nudgeWiFiRadio: true,
+            Key.ntfyEnabled: false,
+            Key.ntfyIntervalMinutes: 15,
         ])
     }
 
@@ -93,6 +98,23 @@ final class Preferences {
     var nudgeWiFiRadio: Bool {
         get { d.bool(forKey: Key.nudgeWiFiRadio) }
         set { d.set(newValue, forKey: Key.nudgeWiFiRadio) }
+    }
+
+    /// Push Mac status to an ntfy topic so the phone can read it.
+    var ntfyEnabled: Bool {
+        get { d.bool(forKey: Key.ntfyEnabled) }
+        set { d.set(newValue, forKey: Key.ntfyEnabled) }
+    }
+
+    /// The topic name is the only auth ntfy.sh provides — generated, never chosen.
+    var ntfyTopic: String? {
+        get { d.string(forKey: Key.ntfyTopic) }
+        set { d.set(newValue, forKey: Key.ntfyTopic) }
+    }
+
+    var ntfyIntervalMinutes: Int {
+        get { d.integer(forKey: Key.ntfyIntervalMinutes) }
+        set { d.set(newValue, forKey: Key.ntfyIntervalMinutes) }
     }
 
     /// Password lives in the Keychain (HotspotJoiner), never here.

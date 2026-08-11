@@ -11,6 +11,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let hold = SleepHold()
     /// Held only so the authorization prompt has a live delegate to talk to.
     private let locationManager = CLLocationManager()
+    private let notifier = Notifier()
+    private var phoneTimer: Timer?
     private var state = GuardEngine.State()
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -31,6 +33,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             toggleReleaseWhenOffline: { Preferences.shared.releaseWhenOffline.toggle() },
             setNetworkSleep: { Preferences.shared.networkSleepMinutes = $0 },
             toggleNudgeRadio: { Preferences.shared.nudgeWiFiRadio.toggle() },
+            togglePhoneStatus: {
+                let p = Preferences.shared
+                p.ntfyEnabled.toggle()
+                if p.ntfyEnabled && p.ntfyTopic == nil { p.ntfyTopic = Notifier.generateTopic() }
+            },
+            configureNtfy: { [weak self] in self?.configureNtfy() },
             setHotspot: { [weak self] in self?.promptForHotspot() },
             toggleLaunchAtLogin: { [weak self] in self?.toggleLaunchAtLogin() },
             runSetup: { [weak self] in self?.showSetupInstructions() },
@@ -45,8 +53,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.state = $0
             self?.updateIcon($0)
         }
-        engine.onGuardRelease = { [weak self] in self?.notify($0.userFacingText) }
-        engine.onGuardResume = { [weak self] in self?.notify($0.resumeText) }
+        engine.onGuardRelease = { [weak self] in
+            self?.notify($0.userFacingText)
+            self?.pushToPhone(priority: .high, event: $0.userFacingText)
+        }
+        engine.onGuardResume = { [weak self] in
+            self?.notify($0.resumeText)
+            self?.pushToPhone(priority: .normal, event: $0.resumeText)
+        }
         // Delivered on wake, since the Mac is asleep the moment this fires.
         engine.onProlongedOutageSleep = { [weak self] mins in
             self?.notify("Slept — no network for \(mins) minutes, so there was nothing to stay awake for")
@@ -55,9 +69,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         requestNotificationPermission()
         updateIcon(state)
+        startPhoneHeartbeat()
+    }
+
+    // MARK: - Phone status (ntfy)
+
+    /// One-minute tick, but Notifier.shouldPost decides whether anything actually
+    /// goes out — heartbeat interval, a 5% battery move, or nothing.
+    private func startPhoneHeartbeat() {
+        phoneTimer?.invalidate()
+        phoneTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            // Timer fires on the main run loop; Swift 6 can't infer that.
+            MainActor.assumeIsolated { self?.pushToPhone(priority: .min, event: nil) }
+        }
+        pushToPhone(priority: .min, event: nil)
+    }
+
+    private func pushToPhone(priority: Notifier.Priority, event: String?) {
+        let prefs = Preferences.shared
+        guard prefs.ntfyEnabled, let topic = prefs.ntfyTopic, !topic.isEmpty else { return }
+        guard notifier.shouldPost(percent: state.power.percent,
+                                  intervalMinutes: prefs.ntfyIntervalMinutes,
+                                  force: event != nil) else { return }
+
+        notifier.post(.init(percent: state.power.percent,
+                            onAC: state.power.onAC,
+                            isCharging: state.power.isCharging,
+                            holding: state.isHolding,
+                            parked: state.parked?.waitingText,
+                            network: state.network.isOnline ? state.network.interface : "offline",
+                            thermal: state.thermal.label,
+                            sessions: state.sessions.count),
+                      topic: topic, priority: priority, event: event)
+    }
+
+    /// Shows the topic, offers copy, and can roll it if it ever leaks.
+    private func configureNtfy() {
+        let prefs = Preferences.shared
+        if prefs.ntfyTopic == nil { prefs.ntfyTopic = Notifier.generateTopic() }
+        let topic = prefs.ntfyTopic ?? ""
+
+        let alert = NSAlert()
+        alert.messageText = "Phone status feed"
+        alert.informativeText = """
+        Subscribe to this topic in the ntfy app on your phone:
+
+        \(topic)
+
+        The topic name is the only thing keeping this private — anyone who knows \
+        it can read your Mac's battery and status. Don't paste it anywhere public.
+
+        Heartbeats are sent silently. Only guard events buzz.
+        """
+        alert.addButton(withTitle: "Copy topic")
+        alert.addButton(withTitle: "Done")
+        alert.addButton(withTitle: "Generate new")
+
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(topic, forType: .string)
+        case .alertThirdButtonReturn:
+            prefs.ntfyTopic = Notifier.generateTopic()
+        default: break
+        }
     }
 
     func applicationWillTerminate(_ note: Notification) {
+        phoneTimer?.invalidate()
         // Never leave the flag set behind us — the LaunchAgent is the backstop,
         // but a clean quit should not need it.
         engine.releaseForQuit()

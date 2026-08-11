@@ -13,6 +13,8 @@ final class MenuBuilder {
         var toggleReleaseWhenOffline: () -> Void
         var setNetworkSleep: (Int) -> Void
         var toggleNudgeRadio: () -> Void
+        var togglePhoneStatus: () -> Void
+        var configureNtfy: () -> Void
         var setHotspot: () -> Void
         var toggleLaunchAtLogin: () -> Void
         var runSetup: () -> Void
@@ -100,6 +102,17 @@ final class MenuBuilder {
         nudge.state = prefs.nudgeWiFiRadio ? .on : .off
         nudge.image = symbol("antenna.radiowaves.left.and.right")
         menu.addItem(nudge)
+
+        let phone = item("Send status to phone", actions.togglePhoneStatus)
+        phone.state = prefs.ntfyEnabled ? .on : .off
+        phone.image = symbol("iphone")
+        menu.addItem(phone)
+
+        if prefs.ntfyEnabled {
+            let feed = item("Phone feed topic…", actions.configureNtfy)
+            feed.image = symbol("dot.radiowaves.left.and.right")
+            menu.addItem(feed)
+        }
 
         let login = item("Launch at Login", actions.toggleLaunchAtLogin)
         login.state = launchAtLogin ? .on : .off
