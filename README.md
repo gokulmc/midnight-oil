@@ -9,6 +9,10 @@ itself flat.
 
 Menu bar only. Stock `NSMenu`, no Dock icon, no dependencies.
 
+
+![The Midnight Oil menu](docs/menu.png)
+
+
 ---
 
 ## The problem
@@ -91,6 +95,33 @@ header states the current mode:
 | **Lid-close: Awake** · 3h 12m held | holding — closing the lid won't sleep it |
 | **Paused — waiting for power** | a guard tripped; it will re-arm itself |
 | **Lid-close: Sleeps** | off — normal macOS behaviour |
+
+## How it works
+
+```mermaid
+stateDiagram-v2
+    off : Lid-close: Sleeps
+    hold : Holding awake
+    park : Parked
+    guard : Any guard tripped?
+
+    [*] --> off
+    off --> hold : switch on
+    hold --> guard : evaluate
+    guard --> hold : nothing tripped
+    guard --> release : guard tripped ▼
+
+    state release {
+        shutdown : lid shut? → sleep the Mac
+        stay : lid open? → leave it awake
+    }
+
+    release --> park : both outcomes park
+    park --> hold : condition clears → re-arms itself
+    park --> off : manually switched off
+    off --> [*] : mac sleeps (normal)
+```
+
 
 ## Guards
 
