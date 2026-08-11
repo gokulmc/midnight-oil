@@ -43,7 +43,7 @@ final class Preferences {
             Key.networkSleepMinutes: 30,
             Key.nudgeWiFiRadio: true,
             Key.ntfyEnabled: false,
-            Key.ntfyIntervalMinutes: 15,
+            Key.ntfyIntervalMinutes: 30,
         ])
     }
 

@@ -80,9 +80,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         phoneTimer?.invalidate()
         phoneTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             // Timer fires on the main run loop; Swift 6 can't infer that.
-            MainActor.assumeIsolated { self?.pushToPhone(priority: .min, event: nil) }
+            MainActor.assumeIsolated { self?.pushToPhone(priority: .low, event: nil) }
         }
-        pushToPhone(priority: .min, event: nil)
+        // Not immediately: NWPathMonitor hasn't reported at launch, so an instant
+        // post ships the "…" placeholder as the network name. 10s is plenty.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+            self?.pushToPhone(priority: .low, event: nil)
+        }
     }
 
     private func pushToPhone(priority: Notifier.Priority, event: String?) {

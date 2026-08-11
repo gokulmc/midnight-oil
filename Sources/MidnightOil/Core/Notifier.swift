@@ -1,13 +1,16 @@
 // Publishes Mac status to an ntfy topic so a phone widget can show it.
 //
-// Two audiences, one message:
-//   • X-Title  = human text, what the ntfy app shows in the banner.
-//   • body     = compact JSON, what the Scriptable widget parses.
-// Putting JSON in the body keeps widget parsing exact instead of scraping prose.
+// The body is what every subscriber DISPLAYS, so it holds human text, not JSON.
+// An earlier version put JSON there for machine parsing and it rendered as a wall
+// of braces in Notification Center. The structured fields bought nothing once the
+// phone side became a Shortcut that just shows a line.
 //
-// Heartbeats go out at Priority: min so a post every 15 minutes doesn't mean a
-// banner every 15 minutes — the widget still reads them, the phone stays quiet.
-// Only guard events (battery floor, thermal, network) escalate.
+// X-Title must be pure ASCII: HTTP headers are latin-1, so a UTF-8 middle dot
+// arrives as mojibake ("MacBook 77% ? charging"). Separators are transliterated
+// for the header and left intact in the UTF-8 body.
+//
+// Heartbeats go out at Priority: low — visible at a glance, but no sound and no
+// vibration. Only guard events (battery floor, thermal, network) escalate and buzz.
 //
 // The topic name IS the only authentication ntfy.sh offers, so it is generated
 // with 96 bits of randomness and never derived from anything guessable.
@@ -16,7 +19,10 @@ import Foundation
 
 final class Notifier {
     enum Priority: String {
-        case min = "min"        // silent — heartbeats
+        /// Heartbeats. Visible in Notification Center but no sound or vibration —
+        /// "min" would also suppress the banner, and the notification IS the
+        /// display here, so it has to be seen.
+        case low = "low"
         case normal = "default"
         case high = "high"      // guard tripped; worth a buzz
     }
@@ -49,41 +55,23 @@ final class Notifier {
         return "mo-" + bytes.map { String(format: "%02x", $0) }.joined()
     }
 
-    /// True when enough has changed to be worth a post: a guard event, a 5% move,
-    /// or the heartbeat interval elapsing. Avoids chatting for no reason.
+    /// Heartbeats obey the interval strictly. An earlier version also posted on a
+    /// 5% battery move, but lid-closed drain runs 0.27–0.57 %/min — that fires
+    /// every ~10-18 min and quietly defeats a 30-minute setting. Guard events
+    /// (force: true) still send immediately; those are the ones worth knowing now.
     func shouldPost(percent: Int, intervalMinutes: Int, force: Bool) -> Bool {
         if force { return true }
         guard let last = lastPostAt else { return true }
-        if let lp = lastPostedPercent, abs(lp - percent) >= 5 { return true }
         return Date().timeIntervalSince(last) >= Double(max(1, intervalMinutes)) * 60
     }
 
-    func post(_ s: Status, topic: String, priority: Priority = .min, event: String? = nil) {
+    func post(_ s: Status, topic: String, priority: Priority = .low, event: String? = nil) {
         guard !topic.isEmpty, let url = URL(string: "https://ntfy.sh/\(topic)") else { return }
-
-        let payload: [String: Any] = [
-            "pct": s.percent,
-            "ac": s.onAC,
-            "chg": s.isCharging,
-            "hold": s.holding,
-            "parked": s.parked as Any,
-            "net": s.network,
-            "thermal": s.thermal,
-            "sessions": s.sessions,
-            // Epoch seconds. The phone needs this to render staleness — a reading
-            // three hours old shown as current is worse than showing nothing.
-            "t": Int(Date().timeIntervalSince1970),
-            // Pre-formatted so the phone side is one lookup, no string building.
-            // Apple Shortcuts is a poor place to do formatting; the Mac has all
-            // the context anyway.
-            "txt": title(for: s, event: event),
-        ]
-        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return }
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.httpBody = body
-        req.setValue(title(for: s, event: event), forHTTPHeaderField: "X-Title")
+        req.httpBody = Data(detail(for: s, event: event).utf8)
+        req.setValue(asciiSafe(headline(for: s)), forHTTPHeaderField: "X-Title")
         req.setValue(priority.rawValue, forHTTPHeaderField: "X-Priority")
         req.setValue(s.onAC ? "electric_plug" : "battery", forHTTPHeaderField: "X-Tags")
 
@@ -95,10 +83,33 @@ final class Notifier {
         session.dataTask(with: req).resume()
     }
 
-    private func title(for s: Status, event: String?) -> String {
-        if let event { return "MacBook — \(event)" }
-        let power = s.onAC ? (s.isCharging ? "charging" : "on adapter") : "on battery"
-        let mode = s.holding ? "holding awake" : (s.parked.map { _ in "paused" } ?? "normal sleep")
-        return "MacBook \(s.percent)% · \(power) · \(mode)"
+    /// Bold line in the notification. Kept short and ASCII-clean.
+    private func headline(for s: Status) -> String {
+        s.percent >= 0 ? "MacBook \(s.percent)%" : "MacBook"
+    }
+
+    /// The displayed body. UTF-8, so typographic separators are safe here.
+    private func detail(for s: Status, event: String?) -> String {
+        if let event { return event }
+        var parts: [String] = []
+        parts.append(s.onAC ? (s.isCharging ? "charging" : "on adapter") : "on battery")
+        if s.holding { parts.append("holding awake") }
+        else if let p = s.parked { parts.append(p.replacingOccurrences(of: "Paused — ", with: "paused, ")) }
+        else { parts.append("normal sleep") }
+        parts.append(s.network)
+        if s.thermal != "Nominal" { parts.append("thermal \(s.thermal.lowercased())") }
+        parts.append("\(s.sessions) session\(s.sessions == 1 ? "" : "s")")
+        return parts.joined(separator: " · ")
+    }
+
+    /// HTTP headers are latin-1. Anything non-ASCII arrives mangled, so
+    /// transliterate rather than ship mojibake.
+    private func asciiSafe(_ str: String) -> String {
+        let mapped = str
+            .replacingOccurrences(of: "·", with: "-")
+            .replacingOccurrences(of: "—", with: "-")
+            .replacingOccurrences(of: "–", with: "-")
+            .replacingOccurrences(of: "\u{2019}", with: "'")
+        return String(mapped.unicodeScalars.filter { $0.isASCII })
     }
 }
