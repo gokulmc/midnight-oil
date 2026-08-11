@@ -39,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if p.ntfyEnabled && p.ntfyTopic == nil { p.ntfyTopic = Notifier.generateTopic() }
             },
             configureNtfy: { [weak self] in self?.configureNtfy() },
+            setPhoneInterval: { Preferences.shared.ntfyIntervalMinutes = $0 },
             setHotspot: { [weak self] in self?.promptForHotspot() },
             toggleLaunchAtLogin: { [weak self] in self?.toggleLaunchAtLogin() },
             runSetup: { [weak self] in self?.showSetupInstructions() },
@@ -104,7 +105,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             network: state.network.isOnline ? state.network.interface : "offline",
                             thermal: state.thermal.label,
                             sessions: state.sessions.count),
-                      topic: topic, priority: priority, event: event)
+                      topic: topic, priority: priority, event: event,
+                      intervalMinutes: prefs.ntfyIntervalMinutes)
     }
 
     /// Shows the topic, offers copy, and can roll it if it ever leaks.

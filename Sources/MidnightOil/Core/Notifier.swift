@@ -47,6 +47,20 @@ final class Notifier {
 
     private var lastPostedPercent: Int?
     private var lastPostAt: Date?
+    private var lastPostedBucket: Int?
+
+    /// Posts land on IST wall-clock boundaries (10:00, 11:00 …) rather than
+    /// drifting from whenever the app happened to launch. Pinned to Asia/Kolkata
+    /// explicitly so it stays aligned even if the Mac travels.
+    private static let ist = TimeZone(identifier: "Asia/Kolkata") ?? .current
+
+    /// Epoch shifted by the IST offset, floored to the interval. For a 60-minute
+    /// interval that lands on UTC :30, which is IST :00.
+    static func bucket(_ d: Date, intervalMinutes: Int) -> Int {
+        let interval = Double(max(1, intervalMinutes) * 60)
+        let offset = Double(ist.secondsFromGMT(for: d))
+        return Int(floor((d.timeIntervalSince1970 + offset) / interval))
+    }
 
     /// 96 bits — the topic is the only thing standing between this and a public feed.
     static func generateTopic() -> String {
@@ -55,17 +69,17 @@ final class Notifier {
         return "mo-" + bytes.map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Heartbeats obey the interval strictly. An earlier version also posted on a
-    /// 5% battery move, but lid-closed drain runs 0.27–0.57 %/min — that fires
-    /// every ~10-18 min and quietly defeats a 30-minute setting. Guard events
-    /// (force: true) still send immediately; those are the ones worth knowing now.
+    /// One heartbeat per clock bucket. An earlier version also posted on a 5%
+    /// battery move, but lid-closed drain runs 0.27–0.57 %/min — that fires every
+    /// ~10-18 min and quietly defeats the interval. Guard events (force: true)
+    /// still send immediately; those are the ones worth knowing now.
     func shouldPost(percent: Int, intervalMinutes: Int, force: Bool) -> Bool {
         if force { return true }
-        guard let last = lastPostAt else { return true }
-        return Date().timeIntervalSince(last) >= Double(max(1, intervalMinutes)) * 60
+        return Self.bucket(Date(), intervalMinutes: intervalMinutes) != lastPostedBucket
     }
 
-    func post(_ s: Status, topic: String, priority: Priority = .low, event: String? = nil) {
+    func post(_ s: Status, topic: String, priority: Priority = .low,
+              event: String? = nil, intervalMinutes: Int = 60) {
         guard !topic.isEmpty, let url = URL(string: "https://ntfy.sh/\(topic)") else { return }
 
         var req = URLRequest(url: url)
@@ -77,6 +91,8 @@ final class Notifier {
 
         lastPostedPercent = s.percent
         lastPostAt = Date()
+        // Guard events shouldn't consume the hour's heartbeat slot.
+        if event == nil { lastPostedBucket = Self.bucket(lastPostAt!, intervalMinutes: intervalMinutes) }
 
         // Fire and forget. A failed post must never affect the sleep hold — being
         // offline is one of the states this is meant to report on.

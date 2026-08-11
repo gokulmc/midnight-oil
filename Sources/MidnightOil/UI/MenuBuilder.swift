@@ -15,6 +15,7 @@ final class MenuBuilder {
         var toggleNudgeRadio: () -> Void
         var togglePhoneStatus: () -> Void
         var configureNtfy: () -> Void
+        var setPhoneInterval: (Int) -> Void
         var setHotspot: () -> Void
         var toggleLaunchAtLogin: () -> Void
         var runSetup: () -> Void
@@ -112,6 +113,17 @@ final class MenuBuilder {
             let feed = item("Phone feed topic…", actions.configureNtfy)
             feed.image = symbol("dot.radiowaves.left.and.right")
             menu.addItem(feed)
+
+            let every = NSMenuItem(title: "Send every", action: nil, keyEquivalent: "")
+            every.image = symbol("clock")
+            let sub = NSMenu()
+            for (label, mins) in [("30 min", 30), ("1 hour", 60), ("2 hours", 120), ("4 hours", 240)] {
+                let i = item(label, { [actions] in actions.setPhoneInterval(mins) })
+                i.state = prefs.ntfyIntervalMinutes == mins ? .on : .off
+                sub.addItem(i)
+            }
+            every.submenu = sub
+            menu.addItem(every)
         }
 
         let login = item("Launch at Login", actions.toggleLaunchAtLogin)
