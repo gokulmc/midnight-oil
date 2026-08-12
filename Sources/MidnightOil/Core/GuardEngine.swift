@@ -18,6 +18,7 @@ final class GuardEngine {
         var heldSince: Date?
         var power: PowerState = .unknown
         var thermal: ThermalLevel = .nominal
+        var cpuCelsius: Double?
         var sessions: [ClaudeSession] = []
         var network: NetworkState = .unknown
         var authorized = true
@@ -39,6 +40,7 @@ final class GuardEngine {
     private let claude: ClaudeSessionsWatching
     private let network: NetworkMonitoring
     private let hotspot: HotspotJoiner
+    private let temperature = TemperatureReader()
     private let prefs = Preferences.shared
 
     /// Transient drops are routine; don't thrash the radio or the hold on them.
@@ -89,12 +91,14 @@ final class GuardEngine {
         state.thermal = thermal.level
         state.sessions = claude.sessions
         state.network = network.state
+        state.cpuCelsius = temperature.cpuDieCelsius()
         state.isHolding = hold.isHolding
         state.heldSince = hold.heldSince
         state.authorized = SleepHold.isAuthorized()
 
         // Covers the timer and the Claude-idle dwell, which no callback announces.
         tick = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in
+            self?.state.cpuCelsius = self?.temperature.cpuDieCelsius()
             self?.claude.refresh()
             self?.evaluate()
         }

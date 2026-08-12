@@ -35,6 +35,7 @@ final class Notifier {
         var parked: String?
         var network: String
         var thermal: String
+        var cpuCelsius: Double?
         var sessions: Int
     }
 
@@ -113,6 +114,7 @@ final class Notifier {
         else if let p = s.parked { parts.append(p.replacingOccurrences(of: "Paused — ", with: "paused, ")) }
         else { parts.append("normal sleep") }
         parts.append(s.network)
+        if let c = s.cpuCelsius { parts.append("CPU \(Int(c.rounded()))°C") }
         if s.thermal != "Nominal" { parts.append("thermal \(s.thermal.lowercased())") }
         parts.append("\(s.sessions) session\(s.sessions == 1 ? "" : "s")")
         return parts.joined(separator: " · ")

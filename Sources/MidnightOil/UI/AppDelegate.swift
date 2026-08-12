@@ -104,6 +104,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             parked: state.parked?.waitingText,
                             network: state.network.isOnline ? state.network.interface : "offline",
                             thermal: state.thermal.label,
+                            cpuCelsius: state.cpuCelsius,
                             sessions: state.sessions.count),
                       topic: topic, priority: priority, event: event,
                       intervalMinutes: prefs.ntfyIntervalMinutes)

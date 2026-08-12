@@ -131,6 +131,7 @@ The whole point. The hold releases automatically when any of these trip:
 |---|---|---|
 | Battery floor | 25% | macOS's own floor is **1%**, far too late to protect anything |
 | Sustained thermal pressure | `serious`+ for 60s | this machine logged a *Dark Wake Thermal Emergency* while closed on AC |
+| CPU die temperature | reported, not a guard | real degrees via IOHID sensors — `powermetrics` needs root and has no `smc` sampler on Apple Silicon |
 | No network | release 5 min, sleep 30 min | an unreachable Mac has nothing to stay awake for |
 | No live Claude sessions | 15 min | nothing worth burning battery for |
 | Require power adapter | off | opt-in strictness for the bag case |

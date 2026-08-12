@@ -67,7 +67,8 @@ final class MenuBuilder {
         batt.image = batteryIcon(state.power)
         menu.addItem(batt)
 
-        let therm = disabled("Thermal: \(state.thermal.label)")
+        let tempSuffix = state.cpuCelsius.map { "  ·  CPU \(Int($0.rounded()))°C" } ?? ""
+        let therm = disabled("Thermal: \(state.thermal.label)\(tempSuffix)")
         therm.image = state.thermal >= .serious
             ? symbol("thermometer.high", .systemRed)
             : symbol("thermometer.medium", .secondaryLabelColor)
