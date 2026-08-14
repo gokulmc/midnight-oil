@@ -198,7 +198,7 @@ final class MenuBuilder {
         let parent = NSMenuItem(title: "Battery floor", action: nil, keyEquivalent: "")
         parent.image = symbol("battery.25")
         let sub = NSMenu()
-        for pct in [20, 25, 30, 40] {
+        for pct in [5, 10, 20, 25, 30, 40] {
             let i = item("\(pct)%", { [actions] in actions.setBatteryFloor(pct) })
             i.state = prefs.batteryFloor == pct ? .on : .off
             sub.addItem(i)
