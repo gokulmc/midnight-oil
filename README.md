@@ -271,7 +271,8 @@ real-world trip at 19%), the adapter guard, the network guard's full cycle
 (76s grace → release → re-arm 5s after connectivity returned), crash safety,
 sudoers scoping, session liveness filtering, and Open Chrome for Claude with
 Chrome already running (host up, another profile's window open) — claude.ai
-opened in the Primary profile.
+opened in the Primary profile, and a Claude Code session then drove that browser
+through the extension (new tab, navigate, read page text).
 
 **Not yet observed:** the thermal dwell tripping, Launch at Login across a real
 login, flag persistence across a reboot, the 30-minute prolonged-outage sleep, the
