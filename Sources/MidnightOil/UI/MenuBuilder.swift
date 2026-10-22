@@ -8,6 +8,7 @@ final class MenuBuilder {
     struct Actions {
         var toggleHold: () -> Void
         var setAutoOff: (Int) -> Void
+        var openChromeForClaude: () -> Void
         var setBatteryFloor: (Int) -> Void
         var toggleRequireAdapter: () -> Void
         var toggleReleaseWhenOffline: () -> Void
@@ -27,7 +28,7 @@ final class MenuBuilder {
 
     init(actions: Actions) { self.actions = actions }
 
-    func build(_ state: GuardEngine.State, launchAtLogin: Bool) -> NSMenu {
+    func build(_ state: GuardEngine.State, launchAtLogin: Bool, chromeHostRunning: Bool) -> NSMenu {
         let menu = NSMenu()
 
         menu.addItem(header(state))
@@ -62,6 +63,17 @@ final class MenuBuilder {
 
         menu.addItem(.separator())
         menu.addItem(sessionsMenu(state.sessions))
+
+        // Grey, not orange, for "not running": it's the normal resting state.
+        let chrome = disabled(chromeHostRunning ? "Claude in Chrome: host running"
+                                                : "Claude in Chrome: host not running")
+        chrome.image = symbol("puzzlepiece.extension.fill",
+                              chromeHostRunning ? .systemGreen : .secondaryLabelColor)
+        menu.addItem(chrome)
+
+        let openChrome = item("Open Chrome for Claude", actions.openChromeForClaude)
+        openChrome.image = symbol("globe")
+        menu.addItem(openChrome)
 
         let batt = disabled(batteryLine(state.power))
         batt.image = batteryIcon(state.power)

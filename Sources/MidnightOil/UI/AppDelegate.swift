@@ -28,6 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.engine.setHolding(!self.state.isHolding)
             },
             setAutoOff: { Preferences.shared.autoOffMinutes = $0 },
+            openChromeForClaude: { [weak self] in self?.openChromeForClaude() },
             setBatteryFloor: { Preferences.shared.batteryFloor = $0 },
             toggleRequireAdapter: { Preferences.shared.requireAdapter.toggle() },
             toggleReleaseWhenOffline: { Preferences.shared.releaseWhenOffline.toggle() },
@@ -154,7 +155,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         engine.refreshAuthorization()
-        let fresh = builder.build(state, launchAtLogin: isLaunchAtLoginEnabled)
+        let fresh = builder.build(state, launchAtLogin: isLaunchAtLoginEnabled,
+                                 chromeHostRunning: ChromeLauncher.isHostRunning())
         menu.removeAllItems()
         for item in fresh.items {
             fresh.removeItem(item)
@@ -184,6 +186,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             else { try SMAppService.mainApp.register() }
         } catch {
             present(title: "Couldn't change Launch at Login", body: error.localizedDescription)
+        }
+    }
+
+    // MARK: - Claude in Chrome
+
+    private func openChromeForClaude() {
+        guard ChromeLauncher.isInstalled else {
+            present(title: "Google Chrome isn't installed",
+                    body: "Midnight Oil opens claude.ai in Chrome so the Claude in Chrome extension can attach to Claude Code. Install Chrome and the extension first.")
+            return
+        }
+        // `open` is quick but goes through LaunchServices; never block the main thread on it.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do { try ChromeLauncher.open() }
+            catch {
+                DispatchQueue.main.async {
+                    self?.present(title: "Couldn't open Chrome for Claude", body: error.localizedDescription)
+                }
+            }
         }
     }
 

@@ -96,6 +96,16 @@ header states the current mode:
 | **Paused — waiting for power** | a guard tripped; it will re-arm itself |
 | **Lid-close: Sleeps** | off — normal macOS behaviour |
 
+### Claude in Chrome
+
+**Open Chrome for Claude** opens claude.ai in the Primary (`Default`) Chrome
+profile via `open -n`, so it works whether Chrome is quit, showing another
+profile's window, or idling in the background with no windows. The status row
+above it says whether the extension's native messaging host
+(`claude --chrome-native-host`) is running for your user, checked when the menu
+opens. It does not prove the extension is signed in or that a Claude Code session
+has selected the browser — use `/chrome` in Claude Code for that.
+
 ## How it works
 
 ```mermaid
@@ -235,6 +245,7 @@ Core/
   SleepHold.swift      the only code that touches SleepDisabled; forces sleep
   GuardEngine.swift    policy — when to let go, and when to re-arm
   HotspotJoiner.swift  CoreWLAN rejoin + Keychain password + radio nudge
+  ChromeLauncher.swift opens Chrome in the Primary profile; native-host liveness
   Contracts.swift      shared types; the monitors implement these protocols
   Preferences.swift    UserDefaults, with each default's reasoning documented
 Monitors/
@@ -258,12 +269,15 @@ one privileged operation has a single owner.
 force-sleep on guard release, the battery-floor guard (including one unprompted
 real-world trip at 19%), the adapter guard, the network guard's full cycle
 (76s grace → release → re-arm 5s after connectivity returned), crash safety,
-sudoers scoping, and session liveness filtering.
+sudoers scoping, session liveness filtering, and Open Chrome for Claude with
+Chrome already running (host up, another profile's window open) — claude.ai
+opened in the Primary profile.
 
 **Not yet observed:** the thermal dwell tripping, Launch at Login across a real
 login, flag persistence across a reboot, the 30-minute prolonged-outage sleep, the
 app performing its own radio nudge, and the CoreWLAN rejoin — `associate()` has
-never executed.
+never executed, and Open Chrome for Claude from a fully quit Chrome or from
+windowless background mode, plus its two failure alerts.
 
 The distinction is kept deliberately. The force-sleep defect above existed
 *precisely because* that code had never run, and nothing here is claimed to work

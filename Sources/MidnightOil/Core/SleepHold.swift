@@ -123,8 +123,10 @@ final class SleepHold {
 
     // MARK: - Process helper
 
+    /// Shared with ChromeLauncher. Absolute path + argv (no shell), stdout and stderr
+    /// merged, synchronous.
     @discardableResult
-    private static func shell(_ path: String, _ args: [String]) -> (status: Int32, output: String)? {
+    static func shell(_ path: String, _ args: [String]) -> (status: Int32, output: String)? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = args
