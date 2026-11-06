@@ -11,3 +11,6 @@ AppIcon.icns
 AppIcon.iconset/
 
 .DS_Store
+
+# python bytecode from scripts/qpc tests
+__pycache__/

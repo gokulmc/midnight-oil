@@ -106,6 +106,100 @@ above it says whether the extension's native messaging host
 opens. It does not prove the extension is signed in or that a Claude Code session
 has selected the browser — use `/chrome` in Claude Code for that.
 
+### Compute on QPC
+
+The **Compute** rows move every live Claude Code session off this Mac and onto
+**QPC**, an always-on Ubuntu box on the tailnet, so the work keeps running when the
+Mac sleeps, dies or loses signal. Reconnect from Terminal (**Open QPC session**) or
+from the phone, where each session appears in Remote Control as `qpc · <name>`.
+
+| Row | What it does |
+|---|---|
+| **Compute: This Mac** / **QPC · N sessions** | where the sessions are running |
+| **Move sessions to QPC** | stops each session here and resumes it on QPC in tmux |
+| **Bring sessions back to Mac** | asks the QPC sessions to exit, restores the code and conversation here |
+| **Open QPC session ▸** | Terminal on `ssh -t q@qpc tmux attach -t mo-<slug>`; ● shows tmux liveness as of the last menu open |
+| **Hand off to QPC before battery sleep** | opt-in; see the caveat below |
+| **QPC host…** | `user@host`, default `q@qpc` |
+
+What a move does, per repo (repos in parallel, sessions in one repo share one
+snapshot):
+
+1. Preflight: Tailscale is running (it runs `tailscale up` once if stopped), QPC
+   answers over ssh, tmux is installed there and **Claude is logged in there**. Any
+   failure shows an alert and changes nothing.
+2. Skips, with a reason, before anything is stopped: not a git repo, outside `$HOME`,
+   no commits, detached HEAD, merge/rebase/cherry-pick in progress, dirty submodules,
+   changed Git LFS files, no saved conversation, or the repo already has sessions on QPC.
+3. SIGTERM each session (up to 10 s to exit).
+4. Snapshot the whole worktree, uncommitted and untracked files included, into a
+   commit built in a temporary index. HEAD, your branches and the real index never
+   move. The snapshot lives only at `refs/mo/<sessionId>`.
+5. `git push` of that snapshot straight to QPC over the tailnet, only into `refs/mo/*`.
+   **Nothing goes to GitHub.** The only GitHub traffic is QPC making its first clone of
+   a repo, using its own `gh` login.
+6. Git-ignored files (`.env`, `*.local.json`, …) are rsynced to QPC. Regenerable
+   directories are left out (`node_modules`, `.venv`, `venv`, `__pycache__`, `.next`,
+   `.turbo`, `dist`, `build`, `.build`, `DerivedData`, `Pods`, `target`, `.gradle`,
+   `.terraform`, `.DS_Store`, `.stversions`), files over 50 MiB are skipped, and so is
+   any directory entry whose contents total over 200 MiB. The summary lists what was left out.
+7. The conversation transcript is copied to QPC and QPC runs, detached under
+   `systemd-run --user`, `claude --resume <id> --fork-session --remote-control "qpc · <name>"`
+   in tmux `mo-<slug>`. The fork gets a new session id; it holds the full history.
+
+If the Mac dies or sleeps in step 7, between the adopt ssh and its reply, QPC still runs the
+session. The Mac writes its record (marked pending) *before* sending adopt, and QPC's state file
+keeps the Mac paths, so **reconcile** (at launch, and before every bring-back) rebuilds records
+for sessions QPC runs that the Mac lost, and forgets pending records QPC never heard of.
+
+Every ssh, git and rsync call of a handoff shares one multiplexed connection
+(`ControlMaster=auto`, `ControlPersist=60`, socket in `/tmp/mo-ssh-<uid>/`, set `MO_NO_SSH_MUX=1`
+to turn it off) with `ConnectTimeout=15` and `ServerAliveInterval=5`; the preflight retries once
+if the first ssh times out.
+
+Bringing back reverses it: `/exit` into each tmux session, a snapshot on QPC, then on the
+Mac the branch fast-forwards to QPC's head and the worktree takes QPC's uncommitted
+state, so it shows up as ordinary changes. It refuses (and leaves QPC running) when the
+Mac was edited since the move ("Mac changed since handoff"), or is on another branch. The
+pre-return Mac state is kept at `refs/mo/<sessionId>-premac`. The notification and the
+summary give the forked session id to `claude --resume`.
+
+**One-time QPC setup:**
+
+```
+sudo apt-get install -y tmux git-lfs rsync       # as root, once
+curl -fsSL https://claude.ai/install.sh | bash   # as q: puts claude at ~/.local/bin/claude
+claude                                           # as q: sign in once
+gh auth status                                   # as q: needed for the first clone of a GitHub repo
+```
+
+Midnight Oil installs and updates its own QPC helper (`~/mo/bin/mo-remote`, shipped in
+the app bundle) over ssh whenever its `VERSION` differs. Repos live at `~/mo/<path
+relative to your home>`; never at `~/code-mirror`, which is Syncthing's one-way backup.
+
+**Safety:**
+
+- Sessions are stopped on the Mac before they continue on QPC; there are never two
+  writers. A session that fails midway is reported with its `claude --resume` id.
+- Nothing is pushed to GitHub, and ignored files (secrets included) are copied to QPC
+  only, the same exposure the Syncthing mirror already has.
+- Everything remote is argv-based; names and paths are validated, never spliced into a
+  shell string.
+
+**Battery-floor caveat:** the pre-sleep handoff runs from the battery-floor guard, and
+that guard only fires while the hold is on. It does not cover a Mac that dies lid-open
+with the hold off. It moves only repos QPC has already cloned (a first clone won't fit
+in the 45 s window), pushes the result to the phone feed if that's on, then sleeps.
+
+**Testing it safely:** `MidnightOil --handoff-test to-qpc|to-mac --cwd-prefix <dir>
+[--deadline-seconds N]` runs a move or return with no UI, restricted to sessions and
+records inside `<dir>`, and prints JSON. It refuses `$HOME`, `/`, anything containing
+`$HOME`, and anything touching `~/Code`. `swift test` covers the logic;
+`MO_LIVE_QPC=1 swift test --filter LiveQPCTests` exercises the real ssh/rsync/git
+plumbing against QPC with a throwaway repo and no Claude session.
+
+---
+
 ## How it works
 
 ```mermaid
@@ -248,6 +342,12 @@ Core/
   ChromeLauncher.swift opens Chrome in the Primary profile; native-host liveness
   Contracts.swift      shared types; the monitors implement these protocols
   Preferences.swift    UserDefaults, with each default's reasoning documented
+  Handoff.swift        move-to-QPC models + pure logic: naming, grouping, skip reasons
+  GitRecipes.swift     snapshot / push / return recipes, ignored-file filter, child env
+  QPCRemote.swift      Tailscale preflight, ssh to mo-remote, helper install, rsync
+  HandoffEngine.swift  orchestration: Mac -> QPC and back
+  HandoffSummary.swift wording of the result alerts
+  HandoffTestMode.swift --handoff-test headless runner and its safety guard
 Monitors/
   PowerMonitor.swift            IOKit power sources
   ThermalMonitor.swift          thermalState with a 60s dwell
@@ -256,6 +356,11 @@ Monitors/
 UI/
   MenuBuilder.swift    stock NSMenu, SF Symbol icons
   AppDelegate.swift    wiring, notifications, login item
+  ComputeController.swift  Compute rows: move / bring back / open / battery hook
+scripts/qpc/
+  mo-remote            the QPC-side helper (python3, JSON in/out), installed over ssh
+  test_mo_remote.py    stdlib tests for it: python3 scripts/qpc/test_mo_remote.py
+Tests/MidnightOilTests/  swift test: pure logic, git recipes end to end, engine with a fake QPC
 ```
 
 `SleepHold` is the mechanism and `GuardEngine` is the policy — kept apart so the
@@ -279,6 +384,30 @@ login, flag persistence across a reboot, the 30-minute prolonged-outage sleep, t
 app performing its own radio nudge, and the CoreWLAN rejoin — `associate()` has
 never executed, and Open Chrome for Claude from a fully quit Chrome or from
 windowless background mode, plus its two failure alerts.
+
+**Compute on QPC, observed:** the helper install/update, `ping`, the Claude-login
+refusal, `prepare`, `git push` and `rsync` to a path containing a space, the detached
+`systemd-run` adopt with tmux surviving the unit, `/exit` via tmux, the retire snapshot
+and the return trip, all against the real QPC with a throwaway repo and a stand-in for
+`claude`; and the snapshot/apply/return recipes in `swift test`.
+
+**Compute on QPC, not yet observed:** a real Claude session resumed on QPC (QPC wasn't
+logged in when this was built), so `--resume --fork-session --remote-control`, the
+phone seeing `qpc · …`, and the fork transcript resuming from VS Code's history are
+untested; a move or return of real sessions through the menu or `--handoff-test`
+(only the no-session path ran); the confirm and summary alerts; Open QPC session in
+Terminal (macOS Automation prompt); the battery-floor hook firing for real, including
+the ntfy line and the 45 s window; first clone of a GitHub repo through `gh` on QPC;
+submodules and LFS repos on QPC; a *power-loss* "Mac dies mid-handoff" (the process-kill case is
+observed, below).
+
+**Mac dies after adopt, observed:** with a real Claude session started in a pty, the headless
+`to-qpc` was SIGKILLed 0.05 s after the adopt ssh was issued. The pending record was in the app
+prefs and QPC was running the session; `to-mac` reconciled (cleared pending) and brought it back.
+Run again with the prefs record deleted, `to-mac` rebuilt it from QPC's state file (reconcile) and
+brought it back. A pending record for a session QPC never heard of was dropped. Not observed: a real
+power loss (the prefs write could be lost; reconcile covers that case), and the launch-time
+reconcile in the running app.
 
 The distinction is kept deliberately. The force-sleep defect above existed
 *precisely because* that code had never run, and nothing here is claimed to work

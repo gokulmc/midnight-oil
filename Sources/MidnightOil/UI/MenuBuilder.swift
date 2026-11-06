@@ -18,9 +18,22 @@ final class MenuBuilder {
         var configureNtfy: () -> Void
         var setPhoneInterval: (Int) -> Void
         var setHotspot: () -> Void
+        var moveToQPC: () -> Void
+        var bringBackFromQPC: () -> Void
+        var openQPCSession: (String) -> Void
+        var toggleHandoffBeforeSleep: () -> Void
+        var setQPCHost: () -> Void
         var toggleLaunchAtLogin: () -> Void
         var runSetup: () -> Void
         var quit: () -> Void
+    }
+
+    /// What the Compute section needs; built by ComputeController.
+    struct ComputeState {
+        var records: [QPCSessionRecord] = []
+        var alive: [String: Bool] = [:]
+        var busy = false
+        var canMove = false
     }
 
     private let actions: Actions
@@ -28,7 +41,8 @@ final class MenuBuilder {
 
     init(actions: Actions) { self.actions = actions }
 
-    func build(_ state: GuardEngine.State, launchAtLogin: Bool, chromeHostRunning: Bool) -> NSMenu {
+    func build(_ state: GuardEngine.State, launchAtLogin: Bool, chromeHostRunning: Bool,
+               compute: ComputeState = ComputeState()) -> NSMenu {
         let menu = NSMenu()
 
         menu.addItem(header(state))
@@ -74,6 +88,10 @@ final class MenuBuilder {
         let openChrome = item("Open Chrome for Claude", actions.openChromeForClaude)
         openChrome.image = symbol("globe")
         menu.addItem(openChrome)
+
+        menu.addItem(.separator())
+        addComputeSection(to: menu, compute)
+        menu.addItem(.separator())
 
         let batt = disabled(batteryLine(state.power))
         batt.image = batteryIcon(state.power)
@@ -139,6 +157,15 @@ final class MenuBuilder {
             menu.addItem(every)
         }
 
+        let handoff = item("Hand off to QPC before battery sleep", actions.toggleHandoffBeforeSleep)
+        handoff.state = prefs.handoffBeforeBatterySleep ? .on : .off
+        handoff.image = symbol("server.rack")
+        menu.addItem(handoff)
+
+        let host = item("QPC host: \(prefs.qpcHost)…", actions.setQPCHost)
+        host.image = symbol("network")
+        menu.addItem(host)
+
         let login = item("Launch at Login", actions.toggleLaunchAtLogin)
         login.state = launchAtLogin ? .on : .off
         login.image = symbol("power.circle.fill")
@@ -176,6 +203,39 @@ final class MenuBuilder {
         let i = disabled(text)
         i.image = icon
         return i
+    }
+
+    /// Where the sessions are running, and the moves between the two places.
+    private func addComputeSection(to menu: NSMenu, _ c: ComputeState) {
+        let n = c.records.count
+        let header = disabled(n == 0 ? "Compute: This Mac" : "Compute: QPC · \(n) session\(n == 1 ? "" : "s")")
+        header.image = n == 0 ? symbol("laptopcomputer", .secondaryLabelColor) : symbol("server.rack", .systemGreen)
+        menu.addItem(header)
+
+        let move = item(c.busy ? "Working on QPC…" : "Move sessions to QPC", actions.moveToQPC)
+        move.isEnabled = c.canMove && !c.busy
+        move.image = symbol("arrow.up.right.circle")
+        menu.addItem(move)
+
+        let back = item("Bring sessions back to Mac", actions.bringBackFromQPC)
+        back.isEnabled = n > 0 && !c.busy
+        back.image = symbol("arrow.down.left.circle")
+        menu.addItem(back)
+
+        let open = NSMenuItem(title: "Open QPC session", action: nil, keyEquivalent: "")
+        open.image = symbol("terminal")
+        open.isEnabled = n > 0
+        if n > 0 {
+            let sub = NSMenu()
+            for r in c.records {
+                let state = c.alive[r.slug].map { $0 ? "running" : "not running" } ?? "…"
+                let i = item("mo-\(r.slug)  ·  \(state)", { [actions] in actions.openQPCSession(r.slug) })
+                i.image = symbol("circle.fill", c.alive[r.slug] == true ? .systemGreen : .secondaryLabelColor)
+                sub.addItem(i)
+            }
+            open.submenu = sub
+        }
+        menu.addItem(open)
     }
 
     private func autoOffMenu() -> NSMenuItem {

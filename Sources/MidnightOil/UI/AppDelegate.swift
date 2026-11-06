@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Held only so the authorization prompt has a live delegate to talk to.
     private let locationManager = CLLocationManager()
     private let notifier = Notifier()
+    private var compute: ComputeController!
     private var phoneTimer: Timer?
     private var state = GuardEngine.State()
 
@@ -42,10 +43,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             configureNtfy: { [weak self] in self?.configureNtfy() },
             setPhoneInterval: { Preferences.shared.ntfyIntervalMinutes = $0 },
             setHotspot: { [weak self] in self?.promptForHotspot() },
+            moveToQPC: { [weak self] in self?.compute.moveSessions() },
+            bringBackFromQPC: { [weak self] in self?.compute.bringBack() },
+            openQPCSession: { [weak self] in self?.compute.open(slug: $0) },
+            toggleHandoffBeforeSleep: { Preferences.shared.handoffBeforeBatterySleep.toggle() },
+            setQPCHost: { [weak self] in self?.compute.promptForHost() },
             toggleLaunchAtLogin: { [weak self] in self?.toggleLaunchAtLogin() },
             runSetup: { [weak self] in self?.showSetupInstructions() },
             quit: { NSApp.terminate(nil) }
         ))
+
+        compute = ComputeController(env: .init(
+            notify: { [weak self] in self?.notify($0) },
+            present: { [weak self] title, body in
+                // Async, not MainActor.run: that never fires while another alert is modal.
+                DispatchQueue.main.async { self?.present(title: title, body: body) }
+            },
+            sessions: { [weak self] in self?.state.sessions ?? [] },
+            pushToPhone: { [weak self] event, completion in
+                guard let self else { completion(); return }
+                self.pushToPhone(priority: .high, event: event, completion: completion)
+            }
+        ))
+
+        // Settle any half-finished handoff (the Mac died or slept between "adopt" and its reply).
+        // Delayed so the network is up; it runs in the background and says nothing unless it finds something.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in self?.compute.reconcileInBackground() }
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.menu = NSMenu()
@@ -66,6 +89,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Delivered on wake, since the Mac is asleep the moment this fires.
         engine.onProlongedOutageSleep = { [weak self] mins in
             self?.notify("Slept — no network for \(mins) minutes, so there was nothing to stay awake for")
+        }
+        // Battery floor only (GuardEngine enforces that): hand sessions to QPC, then sleep.
+        engine.beforeForceSleep = { [weak self] _, deadline, done in
+            guard let self else { done(); return }
+            self.compute.handoffBeforeSleep(deadline: deadline, done: done)
         }
         engine.start()
 
@@ -91,12 +119,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func pushToPhone(priority: Notifier.Priority, event: String?) {
+    private func pushToPhone(priority: Notifier.Priority, event: String?, completion: (() -> Void)? = nil) {
         let prefs = Preferences.shared
-        guard prefs.ntfyEnabled, let topic = prefs.ntfyTopic, !topic.isEmpty else { return }
+        guard prefs.ntfyEnabled, let topic = prefs.ntfyTopic, !topic.isEmpty else { completion?(); return }
         guard notifier.shouldPost(percent: state.power.percent,
                                   intervalMinutes: prefs.ntfyIntervalMinutes,
-                                  force: event != nil) else { return }
+                                  force: event != nil) else { completion?(); return }
 
         notifier.post(.init(percent: state.power.percent,
                             onAC: state.power.onAC,
@@ -108,7 +136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             cpuCelsius: state.cpuCelsius,
                             sessions: state.sessions.count),
                       topic: topic, priority: priority, event: event,
-                      intervalMinutes: prefs.ntfyIntervalMinutes)
+                      intervalMinutes: prefs.ntfyIntervalMinutes, completion: completion)
     }
 
     /// Shows the topic, offers copy, and can roll it if it ever leaks.
@@ -156,7 +184,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         engine.refreshAuthorization()
         let fresh = builder.build(state, launchAtLogin: isLaunchAtLoginEnabled,
-                                 chromeHostRunning: ChromeLauncher.isHostRunning())
+                                 chromeHostRunning: ChromeLauncher.isHostRunning(),
+                                 compute: compute.menuState)
+        compute.refreshList()   // background; shows up on the next open
         menu.removeAllItems()
         for item in fresh.items {
             fresh.removeItem(item)

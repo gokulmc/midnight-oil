@@ -55,6 +55,8 @@ final class GuardEngine {
     /// itself once nothing is tripped. Cleared by an explicit user toggle, so
     /// turning it off by hand stays off.
     private var suspendedBy: ReleaseReason?
+    /// Non-nil while a hook-delayed sleep is pending; the token makes it fire once.
+    private var pendingSleep: UUID?
 
     /// Main-thread callback whenever anything the menu displays changes.
     var onStateChange: ((State) -> Void)?
@@ -64,6 +66,12 @@ final class GuardEngine {
     var onGuardResume: ((ReleaseReason) -> Void)?
     /// Stage two: slept the Mac after a prolonged outage.
     var onProlongedOutageSleep: ((Int) -> Void)?
+    /// Battery-floor only: runs after the flag is cleared but before the Mac is
+    /// slept, so work (e.g. a remote handoff) can finish first. Call `done` — from
+    /// any thread — when finished; sleep happens then, or at `deadline`, whichever
+    /// is first. Runs on the main thread, so it must return promptly.
+    var beforeForceSleep: ((ReleaseReason, _ deadline: Date, _ done: @escaping () -> Void) -> Void)?
+    var forceSleepGrace: TimeInterval = 45
 
     init(hold: SleepHold,
          power: PowerMonitoring,
@@ -315,11 +323,38 @@ final class GuardEngine {
             state.lastRelease = reason
             state.lastError = nil
             suspendedBy = reason.canAutoResume ? reason : nil
-            onGuardRelease?(reason)
+            onGuardRelease?(reason)   // before sleeping, so the notification gets out
+            forceSleepIfNeeded(reason)
         } catch {
             state.lastError = error.localizedDescription
         }
         syncFromHold()
+    }
+
+    /// Clearing the flag doesn't sleep a lid-shut Mac, so a guard release must.
+    /// Only the battery floor may wait for the hook; thermal and the rest never do.
+    private func forceSleepIfNeeded(_ reason: ReleaseReason) {
+        guard reason.shouldForceSleep else { return }
+
+        guard case .batteryFloor = reason, let hook = beforeForceSleep else {
+            pendingSleep = nil   // an immediate sleep supersedes a pending one
+            hold.sleepIfLidClosed()
+            return
+        }
+        guard pendingSleep == nil else { return }   // the pending one will sleep
+
+        let token = UUID()
+        pendingSleep = token
+        let deadline = Date().addingTimeInterval(forceSleepGrace)
+        let sleep: () -> Void = { [weak self] in
+            guard let self, self.pendingSleep == token else { return }   // already fired
+            self.pendingSleep = nil
+            // Plugged in meanwhile and auto-resumed: sleeping now would undo that.
+            guard !self.hold.isHolding else { return }
+            self.hold.sleepIfLidClosed()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + forceSleepGrace, execute: sleep)
+        hook(reason, deadline) { DispatchQueue.main.async(execute: sleep) }
     }
 
     private func syncFromHold() {

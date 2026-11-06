@@ -80,8 +80,8 @@ final class Notifier {
     }
 
     func post(_ s: Status, topic: String, priority: Priority = .low,
-              event: String? = nil, intervalMinutes: Int = 60) {
-        guard !topic.isEmpty, let url = URL(string: "https://ntfy.sh/\(topic)") else { return }
+              event: String? = nil, intervalMinutes: Int = 60, completion: (() -> Void)? = nil) {
+        guard !topic.isEmpty, let url = URL(string: "https://ntfy.sh/\(topic)") else { completion?(); return }
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -97,7 +97,7 @@ final class Notifier {
 
         // Fire and forget. A failed post must never affect the sleep hold — being
         // offline is one of the states this is meant to report on.
-        session.dataTask(with: req).resume()
+        session.dataTask(with: req) { _, _, _ in completion?() }.resume()
     }
 
     /// Bold line in the notification. Kept short and ASCII-clean.

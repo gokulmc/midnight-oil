@@ -83,6 +83,10 @@ if [[ ! -f "$REPO_ROOT/AppIcon.icns" ]]; then
 fi
 cp "$REPO_ROOT/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 
+# The QPC-side helper ships inside the app; QPCRemote installs it over ssh
+# whenever QPC's copy is missing or its VERSION differs.
+cp "$REPO_ROOT/scripts/qpc/mo-remote" "$APP_DIR/Contents/Resources/mo-remote"
+
 cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

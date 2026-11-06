@@ -22,6 +22,10 @@ final class Preferences {
         static let ntfyEnabled = "ntfyEnabled"
         static let ntfyTopic = "ntfyTopic"
         static let ntfyIntervalMinutes = "ntfyIntervalMinutes"
+        static let qpcSessions = "qpcSessions"
+        static let warmRepos = "warmRepos"
+        static let handoffBeforeBatterySleep = "handoffBeforeBatterySleep"
+        static let qpcHost = "qpcHost"
     }
 
     private init() {
@@ -44,6 +48,8 @@ final class Preferences {
             Key.nudgeWiFiRadio: true,
             Key.ntfyEnabled: false,
             Key.ntfyIntervalMinutes: 30,
+            Key.handoffBeforeBatterySleep: false,
+            Key.qpcHost: "q@qpc",
         ])
     }
 
@@ -121,5 +127,36 @@ final class Preferences {
     var hotspotSSID: String? {
         get { d.string(forKey: Key.hotspotSSID) }
         set { d.set(newValue, forKey: Key.hotspotSSID) }
+    }
+
+    /// Sessions that currently live on QPC, by session id (JSON-encoded). Written only
+    /// on the main thread so the menu and the handoff never race over it.
+    var qpcSessions: [String: QPCSessionRecord] {
+        get { Handoff.loadRecords(d.data(forKey: Key.qpcSessions)) }
+        set {
+            d.set(Handoff.saveRecords(newValue), forKey: Key.qpcSessions)
+            // The pending record must be on disk before the adopt ssh goes out: the whole point
+            // is to survive the process being killed right after.
+            d.synchronize()
+        }
+    }
+
+    /// Repo paths (relative to home) QPC has already cloned — the only ones the
+    /// battery-floor handoff may move, because a first clone won't fit in its window.
+    var warmRepos: [String] {
+        get { d.stringArray(forKey: Key.warmRepos) ?? [] }
+        set { d.set(newValue, forKey: Key.warmRepos) }
+    }
+
+    /// Opt-in: when the battery floor trips, move warm-repo sessions to QPC before sleeping.
+    var handoffBeforeBatterySleep: Bool {
+        get { d.bool(forKey: Key.handoffBeforeBatterySleep) }
+        set { d.set(newValue, forKey: Key.handoffBeforeBatterySleep) }
+    }
+
+    /// `user@host` of the always-on box (Tailscale SSH, no keys). Validated on entry.
+    var qpcHost: String {
+        get { d.string(forKey: Key.qpcHost) ?? "q@qpc" }
+        set { d.set(newValue, forKey: Key.qpcHost) }
     }
 }

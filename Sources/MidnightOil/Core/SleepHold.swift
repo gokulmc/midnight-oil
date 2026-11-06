@@ -6,7 +6,9 @@
 // already shut only re-arms it for the next close — the machine stays awake and
 // keeps draining. Verified: watchdog cleared the flag at 08:42:42 and the Mac was
 // still awake, lid shut, at 08:50. Therefore any guard-initiated release must
-// actively force sleep, or the guard does nothing at all.
+// actively force sleep, or the guard does nothing at all. release() only clears
+// the flag; GuardEngine decides when to call sleepIfLidClosed() afterwards, so it
+// can run a hook between the two.
 
 import Foundation
 import IOKit
@@ -76,10 +78,8 @@ final class SleepHold {
         isHolding = false
         heldSince = nil
 
-        // The critical bit: clearing the flag is not enough while the lid is shut.
-        if reason.shouldForceSleep && Self.isLidClosed() {
-            forceSleepNow()
-        }
+        // Clearing the flag does not sleep a lid-shut Mac; the caller must follow
+        // up with sleepIfLidClosed() for reasons where reason.shouldForceSleep.
         if wasHolding && reason != .userToggle {
             onUnexpectedRelease?(reason)
         }
@@ -124,18 +124,82 @@ final class SleepHold {
     // MARK: - Process helper
 
     /// Shared with ChromeLauncher. Absolute path + argv (no shell), stdout and stderr
-    /// merged, synchronous.
+    /// merged, synchronous; callable from any thread.
+    ///
+    /// `timeout`: past it the process is terminated (SIGKILL after 2 s) and the
+    /// result is status -2 with the output so far plus a "[timed out after Ns]" line.
+    /// `stdin`: written to the child, then the pipe is closed.
+    /// `environment`: replaces the child's env wholesale — pass a merged dict.
     @discardableResult
-    static func shell(_ path: String, _ args: [String]) -> (status: Int32, output: String)? {
+    static func shell(_ path: String, _ args: [String],
+                      timeout: TimeInterval? = nil,
+                      stdin: Data? = nil,
+                      environment: [String: String]? = nil) -> (status: Int32, output: String)? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = args
+        if let environment { p.environment = environment }
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
+        let inPipe = stdin == nil ? nil : Pipe()
+        if let inPipe { p.standardInput = inPipe }
+
+        let exited = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in exited.signal() }
         do { try p.run() } catch { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+
+        // Drain on a separate thread so a chatty child can't fill the pipe and
+        // block while we sit waiting on the timeout.
+        let buffer = LockedBuffer()
+        let drained = DispatchGroup()
+        drained.enter()
+        DispatchQueue.global(qos: .utility).async {
+            let h = pipe.fileHandleForReading
+            while case let d = h.availableData, !d.isEmpty { buffer.append(d) }
+            drained.leave()
+        }
+
+        if let stdin, let inPipe {
+            let h = inPipe.fileHandleForWriting
+            // A child that exits without reading must give EPIPE, not SIGPIPE.
+            _ = fcntl(h.fileDescriptor, F_SETNOSIGPIPE, 1)
+            DispatchQueue.global(qos: .utility).async {
+                try? h.write(contentsOf: stdin)
+                try? h.close()
+            }
+        }
+
+        var timedOut = false
+        if let timeout {
+            if exited.wait(timeout: .now() + timeout) == .timedOut {
+                timedOut = true
+                p.terminate()
+                if exited.wait(timeout: .now() + 2) == .timedOut {
+                    kill(p.processIdentifier, SIGKILL)
+                    _ = exited.wait(timeout: .now() + 2)
+                }
+            }
+        } else {
+            exited.wait()
+        }
+
+        // With a timeout, don't let a grandchild that kept the pipe open hang us.
+        _ = drained.wait(timeout: timeout == nil ? .distantFuture : .now() + 2)
+        var output = String(data: buffer.snapshot(), encoding: .utf8) ?? ""
+
+        if timedOut {
+            if !output.isEmpty && !output.hasSuffix("\n") { output += "\n" }
+            output += "[timed out after \(Int(timeout ?? 0))s]"
+            return (-2, output)
+        }
+        return (p.terminationStatus, output)
     }
+}
+
+private final class LockedBuffer {
+    private let lock = NSLock()
+    private var data = Data()
+    func append(_ d: Data) { lock.lock(); data.append(d); lock.unlock() }
+    func snapshot() -> Data { lock.lock(); defer { lock.unlock() }; return data }
 }

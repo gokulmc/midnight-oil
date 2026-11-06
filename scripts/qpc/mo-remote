@@ -1,0 +1,769 @@
+#!/usr/bin/env python3
+"""mo-remote: the QPC half of Midnight Oil's "move Claude sessions to QPC".
+
+Protocol: one JSON object on stdin ({"cmd": ...}), one JSON object on stdout
+({"ok": true, ...} or {"ok": false, "error": ...}); exit 0 / 1. Midnight Oil
+installs this file at ~/mo/bin/mo-remote and compares VERSION on every preflight.
+
+Nothing here builds a shell string: every git/tmux/systemd call is an argv list,
+and every value from the Mac is validated before it touches a path or a command.
+
+Layout on QPC:  ~/mo/<rel>/        repo clones (never ~/code-mirror: that is Syncthing's)
+                ~/mo/state/<sessionId>.json   one state file per moved session
+                ~/mo/log/<slug>.log           detached adopt logs
+
+Test hooks (env): MO_ROOT (default ~/mo), MO_CLAUDE (claude binary), MO_CLAUDE_JSON,
+MO_PROJECTS (default ~/.claude/projects).
+"""
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+VERSION = "7"
+
+HOME = os.path.expanduser("~")
+MO = os.environ.get("MO_ROOT") or os.path.join(HOME, "mo")
+STATE_DIR = os.path.join(MO, "state")
+LOG_DIR = os.path.join(MO, "log")
+# Ignored files arrive here first and are merged into the repo after the snapshot is
+# applied: rsync'd straight into the repo they would look like untracked changes
+# (QPC's old .gitignore doesn't know about them yet) and the dirty check would refuse.
+STAGING_DIR = os.path.join(MO, "staging")
+CLAUDE = os.environ.get("MO_CLAUDE") or os.path.join(HOME, ".local", "bin", "claude")
+CLAUDE_JSON = os.environ.get("MO_CLAUDE_JSON") or os.path.join(HOME, ".claude.json")
+PROJECTS = os.environ.get("MO_PROJECTS") or os.path.join(HOME, ".claude", "projects")
+
+# Ignored-file filter. Keep identical to IgnoredFilter in Core/Handoff.swift.
+DENY = {"node_modules", ".venv", "venv", "__pycache__", ".next", ".turbo", "dist",
+        "build", ".build", "DerivedData", "Pods", "target", ".gradle", ".terraform",
+        ".DS_Store", ".stversions"}
+FILE_CAP = 50 * 1024 * 1024
+DIR_CAP = 200 * 1024 * 1024
+
+SLUG_RE = re.compile(r"^[a-z0-9-]{1,40}$")
+HEX_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+SID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@+-]{0,199}$")
+OWNER_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+$")
+
+
+class MoError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- validation
+
+def check(cond, msg):
+    if not cond:
+        raise MoError(msg)
+
+
+def valid_rel(rel, allow_empty=False):
+    """A relative path under ~/mo: no '..', no absolute, no NUL, no leading '-'."""
+    if not isinstance(rel, str):
+        return False
+    if rel == "":
+        return allow_empty
+    if "\0" in rel or rel.startswith("/") or len(rel) > 1000:
+        return False
+    parts = rel.split("/")
+    return all(p not in ("", ".", "..") for p in parts) and not rel.startswith("-")
+
+
+def need_rel(req, key="rel", allow_empty=False):
+    v = req.get(key, "" if allow_empty else None)
+    check(valid_rel(v, allow_empty), "bad %s" % key)
+    return v
+
+
+def need_slug(req):
+    v = req.get("slug")
+    check(isinstance(v, str) and SLUG_RE.match(v), "bad slug")
+    return v
+
+
+def need_sid(req):
+    v = req.get("sessionId")
+    check(isinstance(v, str) and SID_RE.match(v), "bad sessionId")
+    return v
+
+
+def need_sha(req, key):
+    v = req.get(key)
+    check(isinstance(v, str) and HEX_RE.match(v), "bad %s" % key)
+    return v
+
+
+def need_branch(req):
+    v = req.get("branch")
+    check(isinstance(v, str) and BRANCH_RE.match(v) and ".." not in v
+          and not v.endswith("/") and not v.endswith(".lock"), "bad branch")
+    return v
+
+
+def encode_path(p):
+    """Claude's transcript folder name: every [^A-Za-z0-9] becomes '-'. JS replaces
+    per UTF-16 code unit, so an astral character becomes two dashes."""
+    out = []
+    for ch in p:
+        if re.match(r"[A-Za-z0-9]", ch):
+            out.append(ch)
+        else:
+            out.append("--" if ord(ch) > 0xFFFF else "-")
+    return "".join(out)
+
+
+def parse_github(url):
+    """owner/repo if url points at github.com, else None."""
+    if not isinstance(url, str):
+        return None
+    m = (re.match(r"^https?://(?:[^@/]+@)?github\.com/([^/]+)/([^/]+?)(?:\.git)?/?$", url)
+         or re.match(r"^git@github\.com:([^/]+)/([^/]+?)(?:\.git)?$", url)
+         or re.match(r"^ssh://git@github\.com/([^/]+)/([^/]+?)(?:\.git)?/?$", url))
+    if not m:
+        return None
+    name = "%s/%s" % (m.group(1), m.group(2))
+    return name if OWNER_REPO_RE.match(name) else None
+
+
+# ------------------------------------------------------------------ plumbing
+
+def run(argv, cwd=None, env=None, inp=None, timeout=60):
+    try:
+        p = subprocess.run(argv, cwd=cwd, env=env, input=inp, capture_output=True,
+                           text=True, errors="surrogateescape", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise MoError("timed out: %s" % " ".join(argv[:3]))
+    except FileNotFoundError:
+        raise MoError("not installed: %s" % argv[0])
+    return p
+
+
+def git(d, *args, env=None, ok=False, timeout=120):
+    p = run(["git", "-C", d] + list(args), env=env, timeout=timeout)
+    if p.returncode != 0 and not ok:
+        raise MoError("git %s failed: %s" % (args[0], (p.stderr or p.stdout).strip()[:300]))
+    return p
+
+
+def merge_staging(sid, d):
+    """Move files staged for `sid` into the repo (newer files on QPC win), then drop the stage."""
+    stage = os.path.join(STAGING_DIR, sid)
+    if not os.path.isdir(stage):
+        return "no staged files"
+    p = run(["rsync", "-a", "--update", stage + "/", d + "/"], timeout=300)
+    if p.returncode != 0:
+        raise MoError("merging ignored files failed: %s" % (p.stderr or p.stdout).strip()[:200])
+    shutil.rmtree(stage, ignore_errors=True)
+    return "merged staged files"
+
+
+def repo_dir(rel):
+    d = os.path.join(MO, rel)
+    check(os.path.isdir(os.path.join(d, ".git")) or os.path.isfile(os.path.join(d, ".git")),
+          "repo not prepared: %s" % rel)
+    return d
+
+
+def ident_env(index=None):
+    env = dict(os.environ, GIT_AUTHOR_NAME="mo", GIT_AUTHOR_EMAIL="mo@qpc",
+               GIT_COMMITTER_NAME="mo", GIT_COMMITTER_EMAIL="mo@qpc")
+    if index:
+        env["GIT_INDEX_FILE"] = index
+    return env
+
+
+def snapshot_tree(d):
+    """Tree of the whole worktree (untracked-not-ignored included) via a temp index,
+    so HEAD, branches and the real index never move."""
+    fd, tmp = tempfile.mkstemp(prefix="mo-idx.")
+    os.close(fd)
+    try:
+        env = ident_env(tmp)
+        git(d, "read-tree", "HEAD", env=env)
+        git(d, "add", "-A", env=env)
+        return git(d, "write-tree", env=env).stdout.strip()
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def snapshot_return(d, sid, st):
+    """What the Mac needs to take a session home: refs/mo/<sid>-back (the worktree) and
+    refs/mo/<sid>-head (the commit it sits on). If the snapshot never got applied there is
+    nothing new on QPC, so the original snapshot is the answer."""
+    if st.get("applied"):
+        back = snapshot(d, "refs/mo/%s-back" % sid)
+        head = git(d, "rev-parse", "HEAD").stdout.strip()
+        branch = git(d, "symbolic-ref", "-q", "--short", "HEAD", ok=True).stdout.strip() or st["branch"]
+    else:
+        back, head, branch = st["snap"], st["base"], st["branch"]
+        git(d, "update-ref", "refs/mo/%s-back" % sid, back)
+    git(d, "update-ref", "refs/mo/%s-head" % sid, head)
+    return back, head, branch
+
+
+def snapshot(d, ref):
+    """Commit the worktree as a child of HEAD and store it only at `ref`."""
+    tree = snapshot_tree(d)
+    c = git(d, "commit-tree", tree, "-p", "HEAD", "-m", "mo snapshot", env=ident_env()).stdout.strip()
+    check(HEX_RE.match(c), "commit-tree gave %r" % c)
+    git(d, "update-ref", ref, c)
+    return c
+
+
+def apply_snapshot(d, branch, base, snap):
+    """Lay `snap`'s tree onto the worktree as uncommitted changes on `branch`@`base`.
+    Idempotent (a second session in the same repo finds it already applied) and
+    refuses a dirty worktree."""
+    head = git(d, "rev-parse", "-q", "--verify", "HEAD", ok=True).stdout.strip()
+    cur = git(d, "symbolic-ref", "-q", "--short", "HEAD", ok=True).stdout.strip()
+    if head == base and cur == branch:
+        want = git(d, "rev-parse", "%s^{tree}" % snap).stdout.strip()
+        if snapshot_tree(d) == want:
+            return "already-applied"
+    if git(d, "status", "--porcelain").stdout.strip():
+        raise MoError("QPC worktree dirty, refusing")
+    git(d, "checkout", "-q", "-B", branch, base)
+    git(d, "read-tree", "-m", "-u", base, snap)
+    git(d, "reset", "-q")
+    if os.path.exists(os.path.join(d, ".gitmodules")):
+        git(d, "submodule", "update", "--init", "--recursive", ok=True, timeout=300)
+    return "applied"
+
+
+class RepoLock:
+    """Serialises adopt-runs of sessions that share one repo."""
+    def __init__(self, rel):
+        os.makedirs(STATE_DIR, exist_ok=True)
+        self.path = os.path.join(STATE_DIR, "lock-" + encode_path(rel))
+
+    def __enter__(self):
+        self.f = open(self.path, "w")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+
+    def __exit__(self, *a):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+class StartLock:
+    """Serialises the claude starts of every adopt on this box."""
+    def __enter__(self):
+        os.makedirs(STATE_DIR, exist_ok=True)
+        self.f = open(os.path.join(STATE_DIR, "lock-start"), "w")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+
+    def __exit__(self, *a):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+# ------------------------------------------------------------------ state
+
+def state_path(sid):
+    return os.path.join(STATE_DIR, sid + ".json")
+
+
+def load_state(sid):
+    try:
+        with open(state_path(sid)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def save_state(st):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = state_path(st["sessionId"]) + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, state_path(st["sessionId"]))
+
+
+def log(slug, msg):
+    os.makedirs(LOG_DIR, exist_ok=True)
+    with open(os.path.join(LOG_DIR, slug + ".log"), "a") as f:
+        f.write("%s %s\n" % (time.strftime("%H:%M:%S"), msg))
+
+
+# ------------------------------------------------------------------ tmux
+
+def tmux_name(slug):
+    return "mo-" + slug
+
+
+def tmux_alive(slug):
+    return run(["tmux", "has-session", "-t", "=" + tmux_name(slug)]).returncode == 0
+
+
+def tmux_names():
+    p = run(["tmux", "list-sessions", "-F", "#{session_name}"])
+    if p.returncode != 0:
+        return []
+    return [n for n in p.stdout.split("\n") if n.startswith("mo-")]
+
+
+def ensure_trusted(cwd, claude_json=None):
+    """Pre-answer Claude's one-time folder-trust prompt for `cwd`, which must resolve to a
+    path strictly inside ~/mo (the clones this helper itself made). Only
+    projects[cwd].hasTrustDialogAccepted is set; every other key, and every other project's
+    entry, is left exactly as it was. Atomic write, under a lock."""
+    claude_json = claude_json or CLAUDE_JSON
+    root = os.path.realpath(MO)
+    real = os.path.realpath(cwd)
+    check(real != root and real.startswith(root + os.sep), "refusing to trust %s: outside %s" % (cwd, root))
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(os.path.join(STATE_DIR, "lock-claude-json"), "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            with open(claude_json) as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            data = {}
+        except ValueError as e:
+            raise MoError("%s is not valid JSON, left alone: %s" % (claude_json, e))
+        check(isinstance(data, dict), "unexpected %s" % claude_json)
+        projects = data.setdefault("projects", {})
+        entry = projects.get(real)
+        if not isinstance(entry, dict):
+            # The keys Claude itself writes for a trusted project.
+            entry = {"allowedTools": [], "mcpContextUris": [], "mcpServers": {},
+                     "enabledMcpjsonServers": [], "disabledMcpjsonServers": [],
+                     "hasClaudeMdExternalIncludesApproved": False,
+                     "hasClaudeMdExternalIncludesWarningShown": False}
+            projects[real] = entry
+        if entry.get("hasTrustDialogAccepted") is True:
+            return "already trusted"
+        entry["hasTrustDialogAccepted"] = True
+        try:
+            mode = os.stat(claude_json).st_mode & 0o777
+        except OSError:
+            mode = 0o600
+        fd, tmp = tempfile.mkstemp(prefix=".claude.json.mo.", dir=os.path.dirname(claude_json))
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(data, f, indent=2)
+            os.chmod(tmp, mode)
+            os.replace(tmp, claude_json)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    return "trusted"
+
+
+TRUST_RE = re.compile(r"Yes, I trust this folder|Is this a project you created or one you trust")
+
+
+def looks_like_trust_prompt(pane):
+    """True when a tmux pane shows Claude's one-time 'do you trust this folder?' screen.
+    That decision is the user's: we only detect it, never answer it."""
+    return bool(TRUST_RE.search(pane or ""))
+
+
+def pane_text(slug):
+    return run(["tmux", "capture-pane", "-p", "-t", "=" + tmux_name(slug) + ":"]).stdout
+
+
+def trust_message(cwd):
+    return "Claude on QPC is asking to trust %s: attach to the tmux session and accept once" % cwd
+
+
+def refresh_needs_trust(st):
+    """A needsTrust session becomes running once the user accepts and claude writes its fork."""
+    if st.get("status") != "needsTrust":
+        return st
+    new = [(m, k) for k, m in jsonls(st["encodedDir"]).items()
+           if k != st["sessionId"] and k not in st.get("before", [])]
+    if new:
+        st.update(status="running", forkId=max(new)[1], error=None)
+        save_state(st)
+    elif not tmux_alive(st["slug"]):
+        st.update(status="failed", error="the tmux session ended before the trust prompt was answered")
+        save_state(st)
+    return st
+
+
+def jsonls(enc_dir):
+    try:
+        return {n[:-6]: os.path.getmtime(os.path.join(enc_dir, n))
+                for n in os.listdir(enc_dir) if n.endswith(".jsonl")}
+    except OSError:
+        return {}
+
+
+# ------------------------------------------------------- ignored-file filter
+
+def dir_size(path, cap):
+    """Total bytes under `path` (symlinks not followed); stops early once past cap."""
+    total = 0
+    stack = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for e in it:
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                        else:
+                            total += e.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+                    if total > cap:
+                        return total
+        except OSError:
+            continue
+    return total
+
+
+def filter_ignored(root, entries):
+    """entries: paths from `git ls-files --others --ignored --exclude-standard
+    --directory -z`. Returns (kept [{path,bytes}], skipped [{path,reason}])."""
+    kept, skipped = [], []
+    for p in entries:
+        if not p:
+            continue
+        parts = [x for x in p.split("/") if x]
+        if any(x in DENY for x in parts):
+            skipped.append({"path": p, "reason": "denylist"})
+            continue
+        full = os.path.join(root, p)
+        if p.endswith("/"):
+            size = dir_size(full, DIR_CAP)
+            if size > DIR_CAP:
+                skipped.append({"path": p, "reason": "dir>200MiB"})
+                continue
+        else:
+            try:
+                size = os.lstat(full).st_size
+            except OSError:
+                continue
+            if size > FILE_CAP:
+                skipped.append({"path": p, "reason": "file>50MiB"})
+                continue
+        kept.append({"path": p, "bytes": size})
+    return kept, skipped
+
+
+def list_ignored(d):
+    out = git(d, "ls-files", "--others", "--ignored", "--exclude-standard",
+              "--directory", "-z").stdout
+    return filter_ignored(d, out.split("\0"))
+
+
+# ------------------------------------------------------------------ commands
+
+def cmd_ping(req):
+    logged_in = False
+    if os.path.exists(CLAUDE):
+        try:
+            p = run([CLAUDE, "auth", "status"], timeout=20)
+            logged_in = bool(json.loads(p.stdout).get("loggedIn") is True)
+        except (MoError, ValueError):
+            logged_in = False
+    os.makedirs(PROJECTS, exist_ok=True)
+    os.makedirs(STAGING_DIR, exist_ok=True)
+    return {"version": VERSION, "claudeLoggedIn": logged_in,
+            "tmux": shutil.which("tmux") is not None, "home": HOME, "moRoot": MO,
+            "projects": PROJECTS, "staging": STAGING_DIR}
+
+
+def cmd_prepare(req):
+    rel = need_rel(req)
+    d = os.path.join(MO, rel)
+    origin = req.get("originURL")
+    branch = req.get("branch") or "main"
+    check(BRANCH_RE.match(branch), "bad branch")
+    created, note = False, None
+    probe = run(["git", "-C", d, "rev-parse", "--git-dir"]) if os.path.isdir(d) else None
+    if probe is None or probe.returncode != 0:
+        os.makedirs(os.path.dirname(d), exist_ok=True)
+        if os.path.isdir(d):
+            check(not os.listdir(d), "%s exists and is not an empty repo" % rel)
+        cloned = False
+        if isinstance(origin, str) and origin and not origin.startswith("-"):
+            gh = parse_github(origin)
+            if gh:
+                p = run(["gh", "repo", "clone", gh, d, "--", "--recurse-submodules"], timeout=600)
+            else:
+                p = run(["git", "clone", "--recurse-submodules", "--", origin, d], timeout=600)
+            cloned = p.returncode == 0
+            if not cloned:
+                note = "clone failed (%s); started an empty repo" % (p.stderr or p.stdout).strip()[:200]
+                shutil.rmtree(d, ignore_errors=True)
+        if not cloned:
+            os.makedirs(d, exist_ok=True)
+            git(d, "init", "-q", "-b", branch)
+        created = True
+    git(d, "config", "user.name", "mo")
+    git(d, "config", "user.email", "mo@qpc")
+    out = {"created": created}
+    if note:
+        out["note"] = note
+    return out
+
+
+def cmd_adopt(req):
+    rel = need_rel(req)
+    subdir = need_rel(req, "subdir", allow_empty=True)
+    branch = need_branch(req)
+    base, snap = need_sha(req, "base"), need_sha(req, "snap")
+    sid, slug = need_sid(req), need_slug(req)
+    rc = req.get("rcName")
+    check(isinstance(rc, str) and 0 < len(rc) <= 200 and "\0" not in rc, "bad rcName")
+    # Where the session lives on the Mac. Stored so a Mac that lost its record (it died or
+    # slept between sending this and reading the reply) can rebuild it from `list`.
+    mac_top, mac_cwd = req.get("macToplevel"), req.get("macCwd")
+    name = req.get("name", "")
+    for v in (mac_top, mac_cwd):
+        check(v is None or (isinstance(v, str) and v.startswith("/") and "\0" not in v and len(v) <= 1000),
+              "bad Mac path")
+    check(isinstance(name, str) and len(name) <= 200 and "\0" not in name, "bad name")
+    repo_dir(rel)
+    if tmux_alive(slug):
+        return {"alreadyRunning": True}
+    d = os.path.join(MO, rel)
+    cwd = os.path.join(d, subdir) if subdir else d
+    st = {"sessionId": sid, "slug": slug, "rel": rel, "subdir": subdir, "branch": branch,
+          "base": base, "snap": snap, "rcName": rc, "status": "starting", "error": None,
+          "forkId": None, "cwd": cwd, "encodedDir": os.path.join(PROJECTS, encode_path(cwd)),
+          "startedAt": int(time.time()), "macToplevel": mac_top, "macCwd": mac_cwd, "name": name}
+    save_state(st)
+    argv = [sys.executable, os.path.abspath(__file__), "adopt-run", state_path(sid)]
+    env = dict(os.environ, XDG_RUNTIME_DIR="/run/user/%d" % os.getuid())
+    # KillMode=process: the tmux server must outlive this transient unit.
+    unit = ["systemd-run", "--user", "--collect", "--property=KillMode=process",
+            "--unit", "mo-adopt-%s-%d" % (slug, int(time.time()))]
+    # Test hooks must survive the hop into the unit; unset in production.
+    unit += ["--setenv=%s=%s" % (k, os.environ[k]) for k in ("MO_ROOT", "MO_CLAUDE", "MO_PROJECTS")
+             if os.environ.get(k)]
+    unit += ["--"] + argv
+    p = run(unit, env=env)
+    if p.returncode != 0:
+        # No user systemd (or it refused): fall back to a detached session of our own.
+        subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        log(slug, "systemd-run failed (%s); used setsid" % p.stderr.strip()[:200])
+    return {"started": True}
+
+
+def adopt_run(statefile):
+    with open(statefile) as f:
+        st = json.load(f)
+    slug, sid = st["slug"], st["sessionId"]
+    try:
+        d = os.path.join(MO, st["rel"])
+        with RepoLock(st["rel"]):
+            log(slug, "apply %s" % apply_snapshot(d, st["branch"], st["base"], st["snap"]))
+            st["applied"] = True
+            save_state(st)
+            log(slug, merge_staging(sid, d))
+        script = 'exec "$1" --resume "$2" --fork-session --remote-control "$3"'
+        # One claude start at a time. Every claude rewrites ~/.claude.json from what it loaded
+        # at startup, so two starting together can erase each other's pre-trust entry (seen
+        # live: the prompt came back for one of four sessions started in parallel).
+        with StartLock():
+            fork = None
+            for attempt in (1, 2):
+                try:
+                    log(slug, "trust: %s" % ensure_trusted(st["cwd"]))
+                except (MoError, OSError) as e:
+                    # Not fatal: the prompt detection below reports needsTrust instead.
+                    log(slug, "trust: not pre-answered (%s)" % e)
+                before = jsonls(st["encodedDir"])
+                st["before"] = sorted(before)
+                p = run(["tmux", "new-session", "-d", "-s", tmux_name(slug), "-c", st["cwd"], "--",
+                         "bash", "-lc", script, "_", CLAUDE, sid, st["rcName"]])
+                check(p.returncode == 0, "tmux: %s" % p.stderr.strip()[:200])
+                prompted = False
+                deadline = time.time() + 20
+                while time.time() < deadline and fork is None:
+                    time.sleep(0.5)
+                    now = jsonls(st["encodedDir"])
+                    new = [(m, k) for k, m in now.items() if k != sid and k not in before]
+                    if new:
+                        fork = max(new)[1]
+                    elif not tmux_alive(slug):
+                        break
+                    elif looks_like_trust_prompt(pane_text(slug)):
+                        prompted = True
+                        break
+                if prompted and attempt == 1:
+                    # Our entry was probably overwritten; write it again and start over.
+                    log(slug, "trust prompt appeared; retrying once")
+                    run(["tmux", "kill-session", "-t", "=" + tmux_name(slug)])
+                    time.sleep(1)
+                    continue
+                if prompted:
+                    # Leave tmux alive so the user can attach and answer once;
+                    # refresh_needs_trust promotes the state to running afterwards.
+                    st.update(status="needsTrust", error=trust_message(st["cwd"]))
+                    log(slug, "needsTrust")
+                    save_state(st)
+                    return
+                break
+            if fork is not None:
+                time.sleep(1.5)  # let claude finish its startup write to ~/.claude.json
+        if fork is None:
+            alive = tmux_alive(slug)
+            if alive:
+                run(["tmux", "kill-session", "-t", "=" + tmux_name(slug)])
+            raise MoError("claude never started a session (%s)" %
+                          ("is Claude logged in on QPC?" if alive else "it exited at once"))
+        st.update(status="running", forkId=fork, error=None)
+    except Exception as e:  # noqa: BLE001 - recorded, not raised: nobody is waiting
+        st.update(status="failed", error=str(e))
+        log(slug, "failed: %s" % e)
+    save_state(st)
+
+
+def cmd_state(req):
+    st = load_state(need_sid(req))
+    check(st is not None, "no such session")
+    st = refresh_needs_trust(st)
+    st["alive"] = tmux_alive(st["slug"])
+    return {"state": st}
+
+
+def cmd_list(req):
+    out, known = [], set()
+    try:
+        names = sorted(os.listdir(STATE_DIR))
+    except OSError:
+        names = []
+    for n in names:
+        if not n.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(STATE_DIR, n)) as f:
+                st = refresh_needs_trust(json.load(f))
+            st["alive"] = tmux_alive(st["slug"])
+            known.add(tmux_name(st["slug"]))
+            out.append(st)
+        except (OSError, ValueError, KeyError):
+            continue
+    return {"sessions": out, "orphans": [n for n in tmux_names() if n not in known]}
+
+
+def cmd_retire(req):
+    sid = need_sid(req)
+    st = load_state(sid)
+    check(st is not None, "no such session")
+    slug = st["slug"]
+    target = "=" + tmux_name(slug) + ":"
+    if tmux_alive(slug):
+        run(["tmux", "send-keys", "-t", target, "/exit"])
+        time.sleep(0.6)
+        run(["tmux", "send-keys", "-t", target, "Enter"])
+        deadline, nudged = time.time() + 20, False
+        while time.time() < deadline and tmux_alive(slug):
+            time.sleep(0.5)
+            if not nudged and time.time() > deadline - 17:
+                # The first Enter may only have accepted the slash-command menu.
+                run(["tmux", "send-keys", "-t", target, "Enter"])
+                nudged = True
+        if tmux_alive(slug):
+            run(["tmux", "kill-session", "-t", "=" + tmux_name(slug)])
+    d = repo_dir(st["rel"])
+    back, head, branch = snapshot_return(d, sid, st)
+    fork = st.get("forkId")
+    enc = st["encodedDir"]
+    if not fork and st.get("status") != "failed":
+        # Only a transcript that appeared after adopt started can be this session's fork:
+        # never another session's (two sessions in one cwd share this folder).
+        skip = set(st.get("before", [])) | {sid}
+        try:
+            skip |= {n[:-5] for n in os.listdir(STATE_DIR) if n.endswith(".json")}
+        except OSError:
+            pass
+        cand = [(m, k) for k, m in jsonls(enc).items() if k not in skip]
+        fork = max(cand)[1] if cand else None
+    st.update(status="retired", forkId=fork)
+    save_state(st)
+    has_dir = bool(fork) and os.path.isdir(os.path.join(enc, fork))
+    return {"back": back, "branch": branch, "head": head, "forkId": fork,
+            "encodedDir": enc, "forkHasDir": has_dir}
+
+
+def cmd_ignored(req):
+    kept, skipped = list_ignored(repo_dir(need_rel(req)))
+    ok_files = []
+    for k in kept:
+        try:
+            k["path"].encode("utf-8")
+            ok_files.append(k)
+        except UnicodeEncodeError:
+            skipped.append({"path": k["path"].encode("utf-8", "replace").decode(), "reason": "not-utf8"})
+    return {"files": [k["path"] for k in ok_files], "bytes": sum(k["bytes"] for k in ok_files),
+            "skipped": skipped}
+
+
+def cmd_forget(req):
+    sid = need_sid(req)
+    st = load_state(sid)
+    if st:
+        try:
+            d = repo_dir(st["rel"])
+            for ref in ("refs/mo/%s" % sid, "refs/mo/base-%s" % sid, "refs/mo/%s-back" % sid,
+                        "refs/mo/%s-head" % sid):
+                git(d, "update-ref", "-d", ref, ok=True)
+        except MoError:
+            pass
+    shutil.rmtree(os.path.join(STAGING_DIR, sid), ignore_errors=True)
+    try:
+        os.unlink(state_path(sid))
+    except OSError:
+        pass
+    return {}
+
+
+def cmd_apply(req):
+    """Diagnostic/test entry: the apply recipe on its own."""
+    d = repo_dir(need_rel(req))
+    return {"result": apply_snapshot(d, need_branch(req), need_sha(req, "base"), need_sha(req, "snap"))}
+
+
+def cmd_snapshot(req):
+    d = repo_dir(need_rel(req))
+    back, head, _ = snapshot_return(d, need_sid(req), {"applied": True})
+    return {"snap": back, "head": head}
+
+
+COMMANDS = {"ping": cmd_ping, "prepare": cmd_prepare, "adopt": cmd_adopt, "state": cmd_state,
+            "list": cmd_list, "retire": cmd_retire, "ignored": cmd_ignored,
+            "forget": cmd_forget, "apply": cmd_apply, "snapshot": cmd_snapshot}
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "adopt-run":
+        adopt_run(sys.argv[2])
+        return 0
+    try:
+        req = json.loads(sys.stdin.read() or "{}")
+        fn = COMMANDS.get(req.get("cmd")) if isinstance(req, dict) else None
+        check(fn is not None, "unknown command")
+        out = {"ok": True}
+        out.update(fn(req))
+        code = 0
+    except MoError as e:
+        out, code = {"ok": False, "error": str(e)}, 1
+    except Exception as e:  # noqa: BLE001
+        out, code = {"ok": False, "error": "internal: %r" % (e,)}, 1
+    sys.stdout.write(json.dumps(out))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -108,7 +108,7 @@ protocol NetworkMonitoring: AnyObject {
 // MARK: - The privileged mechanism
 
 /// Why the hold ended. Determines whether we merely re-arm sleep or actively
-/// force it — see SleepHold.release(reason:).
+/// force it — see GuardEngine.release(_:).
 enum ReleaseReason: Equatable {
     case userToggle
     case batteryFloor(Int)

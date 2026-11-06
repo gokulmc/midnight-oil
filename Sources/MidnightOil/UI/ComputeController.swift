@@ -1,0 +1,260 @@
+// The "Compute" menu section's behaviour: move sessions to QPC, bring them back,
+// open one in Terminal, and the opt-in battery-floor hook. All the slow work runs on
+// background queues (HandoffEngine blocks); this class only decides, asks, and reports.
+//
+// Alerts are presented via DispatchQueue.main.async, never MainActor.run: that call
+// never fires while another NSAlert's modal run loop is up.
+
+import AppKit
+
+@MainActor
+final class ComputeController {
+    struct Env {
+        var notify: (String) -> Void
+        var present: (_ title: String, _ body: String) -> Void
+        var sessions: () -> [ClaudeSession]
+        /// Posts an event line to the phone feed, then calls back (also when ntfy is off).
+        var pushToPhone: (_ event: String, _ completion: @escaping () -> Void) -> Void
+    }
+
+    private let env: Env
+    private let prefs = Preferences.shared
+    private(set) var busy = false
+    /// slug → tmux alive, from the last background `list`; shown on the next menu open.
+    private(set) var alive: [String: Bool] = [:]
+    private var listing = false
+
+    init(env: Env) { self.env = env }
+
+    var records: [QPCSessionRecord] {
+        prefs.qpcSessions.values.sorted { ($0.movedAt, $0.sessionId) < ($1.movedAt, $1.sessionId) }
+    }
+
+    var menuState: MenuBuilder.ComputeState {
+        .init(records: records, alive: alive, busy: busy, canMove: !env.sessions().isEmpty)
+    }
+
+    private func makeEngine() -> HandoffEngine? {
+        guard let remote = QPCRemote(host: prefs.qpcHost) else { return nil }
+        let engine = HandoffEngine(remote: remote)
+        let prefs = self.prefs
+        engine.hooks.recordAdded = { r in
+            var all = prefs.qpcSessions
+            all[r.sessionId] = r
+            prefs.qpcSessions = all
+        }
+        engine.hooks.recordRemoved = { sid in
+            var all = prefs.qpcSessions
+            all[sid] = nil
+            prefs.qpcSessions = all
+        }
+        engine.hooks.warmAdded = { rel in
+            var w = prefs.warmRepos
+            if !w.contains(rel) { w.append(rel); prefs.warmRepos = w }
+        }
+        return engine
+    }
+
+    private func badHost() {
+        env.present("QPC host isn't valid", "“\(prefs.qpcHost)” should look like user@host. Use “QPC host…” to fix it.")
+    }
+
+    private func confirm(_ title: String, _ body: String, _ ok: String) -> Bool {
+        let a = NSAlert()
+        a.messageText = title
+        a.informativeText = body
+        a.addButton(withTitle: ok)
+        a.addButton(withTitle: "Cancel")
+        return a.runModal() == .alertFirstButtonReturn
+    }
+
+    // MARK: - Mac → QPC
+
+    func moveSessions() {
+        guard !busy else { return }
+        let sessions = env.sessions()
+        guard !sessions.isEmpty else {
+            env.present("No Claude sessions", "There are no live Claude Code sessions on this Mac to move.")
+            return
+        }
+        guard let engine = makeEngine() else { badHost(); return }
+        let list = sessions.prefix(8).map { "• \($0.name.isEmpty ? "untitled" : $0.name)  \($0.displayPath)" }
+            .joined(separator: "\n")
+        guard confirm("Move \(sessions.count) session\(sessions.count == 1 ? "" : "s") to QPC?", """
+            \(list)\(sessions.count > 8 ? "\n…" : "")
+
+            Each session is stopped here, its code (including uncommitted changes) and conversation are \
+            copied straight to QPC over Tailscale, and it resumes there in tmux. Nothing goes to GitHub. \
+            Git-ignored files such as .env are copied to QPC too.
+            """, "Move") else { return }
+
+        busy = true
+        env.notify("Moving \(sessions.count) session\(sessions.count == 1 ? "" : "s") to QPC…")
+        let warm = Set(prefs.warmRepos), existing = Array(prefs.qpcSessions.values)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let r = engine.moveToQPC(scope: .all, sessions: sessions, warm: warm, existing: existing)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.busy = false
+                let okCount = r.moved.filter { $0.status != "failed" && $0.status != "needsTrust" }.count
+                if okCount > 0 {
+                    self.env.notify("\(okCount) session\(okCount == 1 ? "" : "s") on QPC. Reconnect from the phone or “Open QPC session”.")
+                }
+                let s = HandoffSummary.move(r)
+                self.env.present(s.title, s.body)
+            }
+        }
+    }
+
+    // MARK: - QPC → Mac
+
+    func bringBack() {
+        guard !busy else { return }
+        let recs = records
+        guard !recs.isEmpty else { return }
+        guard let engine = makeEngine() else { badHost(); return }
+        guard confirm("Bring \(recs.count) session\(recs.count == 1 ? "" : "s") back to this Mac?", """
+            Each QPC session is asked to exit, then its code (commits and uncommitted changes) is \
+            restored here, along with its conversation. A repo you've edited on this Mac since the move \
+            is left alone.
+            """, "Bring Back") else { return }
+
+        busy = true
+        env.notify("Bringing \(recs.count) session\(recs.count == 1 ? "" : "s") back from QPC…")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let r = engine.bringBack(scope: .all, records: recs)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.busy = false
+                if !r.restored.isEmpty { self.env.notify("\(r.restored.count) session(s) back on this Mac.") }
+                let s = HandoffSummary.bringBack(r)
+                self.env.present(s.title, s.body)
+            }
+        }
+    }
+
+    // MARK: - Reconcile
+
+    /// At launch: if the Mac died or slept mid-handoff, QPC may be running a session this Mac has
+    /// no record of (or this Mac has a pending record QPC never heard of). Background, silent
+    /// unless it found something; a failure (QPC unreachable, Tailscale off) is not worth a word.
+    func reconcileInBackground() {
+        guard !busy, let engine = makeEngine() else { return }
+        busy = true
+        let recs = Array(prefs.qpcSessions.values)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let r = engine.reconcile(scope: .all, records: recs)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.busy = false
+                if !r.adopted.isEmpty {
+                    self.env.notify("\(r.adopted.count) session\(r.adopted.count == 1 ? " is" : "s are") still on QPC from an earlier handoff. Use “Bring sessions back to Mac”.")
+                }
+            }
+        }
+    }
+
+    // MARK: - List / open
+
+    /// Called when the menu opens. Never blocks, never polls: the answer shows on the next open.
+    func refreshList() {
+        guard !listing, !busy, !records.isEmpty, let remote = QPCRemote(host: prefs.qpcHost) else { return }
+        listing = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let reply = try? remote.list()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.listing = false
+                if let reply {
+                    self.alive = Dictionary(reply.sessions.map { ($0.slug, $0.alive ?? false) },
+                                            uniquingKeysWith: { _, b in b })
+                }
+            }
+        }
+    }
+
+    /// Terminal gets the command as an osascript argument, never interpolated into the script.
+    func open(slug: String) {
+        guard let cmd = QPCRemote.attachCommand(host: prefs.qpcHost, slug: slug) else { badHost(); return }
+        let script = """
+        on run argv
+            tell application "Terminal"
+                activate
+                do script (item 1 of argv)
+            end tell
+        end run
+        """
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let r = SleepHold.shell("/usr/bin/osascript", ["-e", script, cmd], timeout: 30)
+            if r?.status != 0 {
+                DispatchQueue.main.async {
+                    self?.env.present("Couldn't open Terminal", r?.output ?? "osascript failed")
+                }
+            }
+        }
+    }
+
+    // MARK: - Settings
+
+    func promptForHost() {
+        let alert = NSAlert()
+        alert.messageText = "QPC host"
+        alert.informativeText = "The always-on machine to hand sessions to, as user@host (a Tailscale name works)."
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.stringValue = prefs.qpcHost
+        field.placeholderString = "q@qpc"
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let v = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Handoff.isValidHost(v) else {
+            env.present("That isn't a valid host", "Use the form user@host, for example q@qpc.")
+            return
+        }
+        prefs.qpcHost = v
+    }
+
+    // MARK: - Battery-floor hook
+
+    /// Runs inside GuardEngine's pre-sleep window. `done` is called exactly once, always:
+    /// pref off, nothing to move, QPC unreachable, deadline hit — all end in done().
+    func handoffBeforeSleep(deadline: Date, done: @escaping () -> Void) {
+        let once = Once(done)
+        guard prefs.handoffBeforeBatterySleep, !busy, let engine = makeEngine() else { once.fire(); return }
+        let sessions = env.sessions()
+        guard !sessions.isEmpty else { once.fire(); return }
+
+        busy = true
+        let warm = Set(prefs.warmRepos), existing = Array(prefs.qpcSessions.values)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            // 5 s of slack so the push and the sleep itself still fit in the window.
+            let r = engine.moveToQPC(scope: .warmOnly, deadline: deadline.addingTimeInterval(-5),
+                                     sessions: sessions, warm: warm, existing: existing)
+            DispatchQueue.main.async {
+                guard let self else { once.fire(); return }
+                self.busy = false
+                if let line = HandoffSummary.batteryPush(r) {
+                    self.env.notify(line)
+                    self.env.pushToPhone(line) { once.fire() }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { once.fire() }   // never wait longer
+                } else {
+                    if let e = r.preflightError { self.env.notify("Couldn't hand off to QPC before sleep: \(e)") }
+                    once.fire()
+                }
+            }
+        }
+    }
+}
+
+/// Runs a closure at most once, from any thread.
+final class Once: @unchecked Sendable {
+    private let lock = NSLock()
+    private var f: (() -> Void)?
+    init(_ f: @escaping () -> Void) { self.f = f }
+    func fire() {
+        lock.lock(); let g = f; f = nil; lock.unlock()
+        g?()
+    }
+}
