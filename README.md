@@ -131,7 +131,8 @@ snapshot):
 2. Skips, with a reason, before anything is stopped: not a git repo, outside `$HOME`,
    no commits, detached HEAD, merge/rebase/cherry-pick in progress, dirty submodules,
    changed Git LFS files, no saved conversation, or the repo already has sessions on QPC.
-3. SIGTERM each session (up to 10 s to exit).
+3. Wait for every session in the repo to be idle (see below), with QPC's first clone running
+   in parallel. Then SIGTERM each session (up to 10 s to exit).
 4. Snapshot the whole worktree, uncommitted and untracked files included, into a
    commit built in a temporary index. HEAD, your branches and the real index never
    move. The snapshot lives only at `refs/mo/<sessionId>`.
@@ -146,6 +147,32 @@ snapshot):
 7. The conversation transcript is copied to QPC and QPC runs, detached under
    `systemd-run --user`, `claude --resume <id> --fork-session --remote-control "qpc · <name>"`
    in tmux `mo-<slug>`. The fork gets a new session id; it holds the full history.
+
+**A session mid-turn is never signalled.** SIGTERM would kill the command it is running (a
+real move once did, "Exit code 137"), so a move waits for the session to finish its turn
+first. The state comes from `status` in `~/.claude/sessions/<pid>.json`; Claude Code's own
+values are `idle`, `busy`, `shell` and `waiting`:
+
+| `status` | Meaning | Move |
+|---|---|---|
+| `idle` | between turns | ready |
+| `busy` | model or tool call in flight | wait |
+| `shell` | a shell command or background task is running (a `sleep` run by the Bash tool shows this) | wait; SIGTERM would kill it |
+| `waiting` | parked on a prompt for you (permission, dialog) | wait; approve it and the move continues |
+| missing or unknown | older/odd session file | ready only if neither the transcript nor the status file was written in the last 10 s |
+
+The wait polls every second. The budget is 120 s per move (overall, not per session) for the
+menu item, until 10 s before the deadline for the battery hook, and `--idle-wait-seconds N`
+(default 120) headless. At most one notification ("Waiting for N busy session(s) to finish
+their turn…") is posted. The status is read again right before each SIGTERM; if it flipped
+back to busy, the engine keeps waiting and does not signal. A repo moves whole or not at all,
+so when the budget runs out every session in it is skipped untouched: "busy — still working
+when the wait ran out; try again when it's idle", "waiting for your input", or, for an idle
+session whose neighbour was busy, "another session in this repo was still busy…". A session
+that is only running a long-lived background command (a dev server) stays `shell` and is
+skipped the same way. If a session is idle, gets SIGTERM and still doesn't exit within 10 s,
+it is skipped with "didn't stop after being asked; nothing was moved, the session is still
+yours on the Mac".
 
 If the Mac dies or sleeps in step 7, between the adopt ssh and its reply, QPC still runs the
 session. The Mac writes its record (marked pending) *before* sending adopt, and QPC's state file
@@ -192,7 +219,7 @@ with the hold off. It moves only repos QPC has already cloned (a first clone won
 in the 45 s window), pushes the result to the phone feed if that's on, then sleeps.
 
 **Testing it safely:** `MidnightOil --handoff-test to-qpc|to-mac --cwd-prefix <dir>
-[--deadline-seconds N]` runs a move or return with no UI, restricted to sessions and
+[--deadline-seconds N] [--idle-wait-seconds N]` runs a move or return with no UI, restricted to sessions and
 records inside `<dir>`, and prints JSON. It refuses `$HOME`, `/`, anything containing
 `$HOME`, and anything touching `~/Code`. `swift test` covers the logic;
 `MO_LIVE_QPC=1 swift test --filter LiveQPCTests` exercises the real ssh/rsync/git
@@ -391,11 +418,21 @@ refusal, `prepare`, `git push` and `rsync` to a path containing a space, the det
 and the return trip, all against the real QPC with a throwaway repo and a stand-in for
 `claude`; and the snapshot/apply/return recipes in `swift test`.
 
+**Busy sessions, observed (headless, real `claude` 2.1.319 in a pty, throwaway repos under
+`~/mo-test`):** a session was asked to run `sleep 25 && echo SLEPT25`; the Bash tool ran it as a
+background task, so `status` went `busy` → `shell` (for the 25 s) → `busy` (writing its reply) →
+`idle`. `to-qpc` started while the sleep ran, printed "Waiting for 1 busy session(s)…", only
+started stopping the session after `idle`, and the transcript's tool result reads `SLEPT25
+[exited with code 0]`. The session then ran in tmux on QPC with a fork id, and `to-mac` brought it
+back. With `--idle-wait-seconds 5` and a 60 s sleep the move was skipped with the busy reason,
+the claude process was never signalled (no `refs/mo`, nothing on QPC), and the sleep finished
+with `SLEPT60`. Not observed live: `waiting` (the test Claude ran in auto mode and never asked
+for permission; covered by unit tests only).
+
 **Compute on QPC, not yet observed:** a real Claude session resumed on QPC (QPC wasn't
 logged in when this was built), so `--resume --fork-session --remote-control`, the
 phone seeing `qpc · …`, and the fork transcript resuming from VS Code's history are
-untested; a move or return of real sessions through the menu or `--handoff-test`
-(only the no-session path ran); the confirm and summary alerts; Open QPC session in
+untested; a move or return of real sessions through the menu (headless `--handoff-test` has now run); the confirm and summary alerts; Open QPC session in
 Terminal (macOS Automation prompt); the battery-floor hook firing for real, including
 the ntfy line and the 45 s window; first clone of a GitHub repo through `gh` on QPC;
 submodules and LFS repos on QPC; a *power-loss* "Mac dies mid-handoff" (the process-kill case is

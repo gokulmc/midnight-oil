@@ -1,5 +1,6 @@
 // Headless handoff runner for safe end-to-end testing:
 //   MidnightOil --handoff-test to-qpc|to-mac --cwd-prefix <abs path> [--deadline-seconds N]
+//                        [--idle-wait-seconds N]   (default 120; to-qpc only)
 //
 // It only ever touches sessions/records whose cwd is inside --cwd-prefix, and the
 // prefix is refused if it could reach real work (home, /, anything containing or
@@ -39,16 +40,21 @@ enum HandoffTestMode {
             exit(code)
         }
         guard let mode = argument("--handoff-test", in: args), ["to-qpc", "to-mac"].contains(mode) else {
-            die("usage: MidnightOil --handoff-test to-qpc|to-mac --cwd-prefix <abs path> [--deadline-seconds N]")
+            die("usage: MidnightOil --handoff-test to-qpc|to-mac --cwd-prefix <abs path> [--deadline-seconds N] [--idle-wait-seconds N]")
         }
         let prefix = argument("--cwd-prefix", in: args)
         if let why = refusal(for: prefix) { die(why) }
         let seconds = argument("--deadline-seconds", in: args).flatMap(Double.init) ?? 300
+        let idleWait = argument("--idle-wait-seconds", in: args).flatMap(Double.init) ?? 120
         let prefs = Preferences.shared
         guard let remote = QPCRemote(host: prefs.qpcHost) else { die("invalid qpcHost pref: \(prefs.qpcHost)") }
 
         let scope = HandoffScope.cwdPrefix(prefix!)
         let engine = HandoffEngine(remote: remote)
+        engine.idleWait = idleWait
+        engine.hooks.waitingForIdle = { n in
+            FileHandle.standardError.write(Data("… Waiting for \(n) busy session(s) to finish their turn (up to \(Int(idleWait)) s)…\n".utf8))
+        }
         engine.hooks.progress = { FileHandle.standardError.write(Data(("… " + $0 + "\n").utf8)) }
         engine.hooks.recordAdded = { r in var a = prefs.qpcSessions; a[r.sessionId] = r; prefs.qpcSessions = a }
         engine.hooks.recordRemoved = { sid in var a = prefs.qpcSessions; a[sid] = nil; prefs.qpcSessions = a }

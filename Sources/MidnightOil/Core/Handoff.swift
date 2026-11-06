@@ -141,6 +141,61 @@ enum Handoff {
         }
     }
 
+    // MARK: - Busy / idle
+
+    /// Whether a live session is between turns. Only `.idle` may be signalled.
+    enum Readiness: Equatable {
+        case idle
+        /// Mid-turn: a model response or tool call is in flight, or a background shell is running.
+        case busy
+        /// Mid-turn, parked on the user (permission prompt, dialog).
+        case waiting
+
+        var skipReason: SkipReason? {
+            switch self {
+            case .idle: return nil
+            case .busy: return .busy
+            case .waiting: return .waitingForInput
+            }
+        }
+    }
+
+    /// A transcript or status file untouched for this long counts as quiet when the session's own
+    /// `status` is missing or unknown.
+    static let quietFor: TimeInterval = 10
+
+    /// `status` in `~/.claude/sessions/<pid>.json`. Claude Code's own list of values is
+    /// `busy | shell | idle | waiting` (strings in its binary): `shell` is "idle, but a background
+    /// shell command is running", which a SIGTERM would kill, so it counts as busy.
+    /// Anything else, or no status at all, falls back to quiescence: idle only when neither the
+    /// transcript nor the status file has been written for `quietFor`.
+    static func readiness(status: String?, statusFileModified: Date?, transcriptModified: Date?,
+                          now: Date) -> Readiness {
+        switch status {
+        case "idle": return .idle
+        case "busy", "shell": return .busy
+        case "waiting": return .waiting
+        default:
+            guard let sm = statusFileModified, let tm = transcriptModified else { return .busy }
+            return now.timeIntervalSince(sm) >= quietFor && now.timeIntervalSince(tm) >= quietFor ? .idle : .busy
+        }
+    }
+
+    /// The live reading from disk: the pid's session file plus the transcript's mtime.
+    static func readiness(of s: ClaudeSession, sessionsDir: String, projectsDir: String, now: Date = Date()) -> Readiness {
+        let file = "\(sessionsDir)/\(s.pid).json"
+        var status: String?
+        if let data = FileManager.default.contents(atPath: file),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            status = obj["status"] as? String
+        }
+        func mtime(_ p: String) -> Date? {
+            (try? FileManager.default.attributesOfItem(atPath: p))?[.modificationDate] as? Date
+        }
+        let tm = transcript(sessionId: s.sessionId, cwd: s.cwd, projectsDir: projectsDir).flatMap { mtime($0.jsonl) }
+        return readiness(status: status, statusFileModified: mtime(file), transcriptModified: tm, now: now)
+    }
+
     /// Last check before a SIGTERM: the pid's session file still names this session,
     /// so a recycled pid can never be signalled by mistake.
     static func sessionFileMatches(pid: pid_t, sessionId: String, dir: String) -> Bool {
@@ -311,6 +366,12 @@ enum SkipReason: Codable, Equatable {
     case dirtySubmodules([String])
     case lfsChanges([String])
     case alreadyOnQPC, noTranscript, notWarm, stillRunning, pastDeadline, sessionChanged
+    /// Mid-turn when the idle wait ran out. Nothing was signalled.
+    case busy
+    /// Parked on a prompt for the user (permission, dialog) when the wait ran out. Nothing was signalled.
+    case waitingForInput
+    /// Idle itself, but another session in the same repo was still working: a repo moves whole or not at all.
+    case siblingBusy
     case inspectFailed(String)
 
     var text: String {
@@ -325,7 +386,10 @@ enum SkipReason: Codable, Equatable {
         case .alreadyOnQPC: return "this repo already has sessions on QPC; bring them back first"
         case .noTranscript: return "no saved conversation yet"
         case .notWarm: return "repo isn't cloned on QPC yet (too slow for the battery window)"
-        case .stillRunning: return "didn't stop within 10 s"
+        case .stillRunning: return "didn't stop after being asked; nothing was moved, the session is still yours on the Mac"
+        case .busy: return "busy — still working when the wait ran out; try again when it's idle"
+        case .waitingForInput: return "waiting for your input"
+        case .siblingBusy: return "another session in this repo was still busy when the wait ran out; try again when it's idle"
         case .pastDeadline: return "ran out of time"
         case .sessionChanged: return "session file changed before it could be stopped"
         case .inspectFailed(let m): return "couldn't inspect the repo (\(m))"

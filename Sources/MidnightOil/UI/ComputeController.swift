@@ -52,6 +52,8 @@ final class ComputeController {
             var w = prefs.warmRepos
             if !w.contains(rel) { w.append(rel); prefs.warmRepos = w }
         }
+        let notify = env.notify
+        engine.hooks.waitingForIdle = { n in notify("Waiting for \(n) busy session\(n == 1 ? "" : "s") to finish their turn…") }
         return engine
     }
 
@@ -83,7 +85,8 @@ final class ComputeController {
         guard confirm("Move \(sessions.count) session\(sessions.count == 1 ? "" : "s") to QPC?", """
             \(list)\(sessions.count > 8 ? "\n…" : "")
 
-            Each session is stopped here, its code (including uncommitted changes) and conversation are \
+            A session in the middle of a turn is never interrupted: it is waited for (up to 2 minutes) \
+            and skipped if it is still working. Each idle session is stopped here, its code (including uncommitted changes) and conversation are \
             copied straight to QPC over Tailscale, and it resumes there in tmux. Nothing goes to GitHub. \
             Git-ignored files such as .env are copied to QPC too.
             """, "Move") else { return }
@@ -230,8 +233,9 @@ final class ComputeController {
         let warm = Set(prefs.warmRepos), existing = Array(prefs.qpcSessions.values)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             // 5 s of slack so the push and the sleep itself still fit in the window.
+            // Busy sessions are waited for until 10 s before the window closes, never interrupted.
             let r = engine.moveToQPC(scope: .warmOnly, deadline: deadline.addingTimeInterval(-5),
-                                     sessions: sessions, warm: warm, existing: existing)
+                                     idleUntil: deadline.addingTimeInterval(-10), sessions: sessions, warm: warm, existing: existing)
             DispatchQueue.main.async {
                 guard let self else { once.fire(); return }
                 self.busy = false

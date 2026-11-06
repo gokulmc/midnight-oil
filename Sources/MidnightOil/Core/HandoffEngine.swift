@@ -2,6 +2,10 @@
 // queue. Preferences are never touched here; records and the warm list go out through
 // `hooks`, which are delivered on the main queue.
 //
+// A session that is mid-turn is never signalled: SIGTERM would kill the command it is running.
+// The engine first waits (bounded) for every session in the repo to be idle, with the first clone
+// on QPC running meanwhile, and re-reads the status right before each SIGTERM.
+//
 // Order of risk: everything that can fail without side effects (inspection, transcript
 // lookup, the first clone on QPC) happens BEFORE a Mac session is stopped. After the
 // stop, a failure is reported as `failed` so the summary can say the session is now
@@ -15,6 +19,8 @@ final class HandoffEngine: @unchecked Sendable {
         var recordAdded: (QPCSessionRecord) -> Void = { _ in }
         var recordRemoved: (String) -> Void = { _ in }
         var warmAdded: (String) -> Void = { _ in }
+        /// Called at most once per move, with the number of sessions that are not idle yet.
+        var waitingForIdle: (Int) -> Void = { _ in }
     }
 
     let remote: QPCRemote
@@ -24,6 +30,11 @@ final class HandoffEngine: @unchecked Sendable {
     var projectsDir = NSHomeDirectory() + "/.claude/projects"
     var stopWait: TimeInterval = 10
     var adoptConfirmWait: TimeInterval = 25
+    /// How long a move waits (overall, not per session) for busy sessions to go idle.
+    var idleWait: TimeInterval = 120
+    var idlePoll: TimeInterval = 1
+    /// Where a session's busy/idle state comes from. Injected so tests can script it.
+    var readiness: ((ClaudeSession) -> Handoff.Readiness)?
     /// Injected so tests can't signal real processes.
     var terminate: (pid_t) -> Void = { _ = kill($0, SIGTERM) }
     var isAlive: (pid_t) -> Bool = { kill($0, 0) == 0 || errno == EPERM }
@@ -39,6 +50,10 @@ final class HandoffEngine: @unchecked Sendable {
     private func mainSync(_ f: () -> Void) {
         if Thread.isMainThread { f() } else { DispatchQueue.main.sync(execute: f) }
     }
+    private func readiness(of s: ClaudeSession) -> Handoff.Readiness {
+        if let r = readiness { return r(s) }
+        return Handoff.readiness(of: s, sessionsDir: sessionsDir, projectsDir: projectsDir)
+    }
     private func say(_ s: String) { let h = hooks.progress; main { h(s) } }
 
     // MARK: - Mac → QPC
@@ -49,7 +64,10 @@ final class HandoffEngine: @unchecked Sendable {
         var ignored: [IgnoredStats] = []
     }
 
-    func moveToQPC(scope: HandoffScope, deadline: Date = .distantFuture, sessions: [ClaudeSession],
+    /// `idleUntil`: how long busy sessions are waited for (default: `idleWait` from after the preflight).
+    /// Sessions still mid-turn then are skipped untouched.
+    func moveToQPC(scope: HandoffScope, deadline: Date = .distantFuture, idleUntil: Date? = nil,
+                   sessions: [ClaudeSession],
                    warm: Set<String>, existing: [QPCSessionRecord]) -> MoveResult {
         var result = MoveResult()
         result.unreadable = Handoff.unreadableSessionFiles(dir: sessionsDir)
@@ -79,13 +97,18 @@ final class HandoffEngine: @unchecked Sendable {
         do { ping = try remote.preflight() }
         catch { result.preflightError = error.localizedDescription; return result }
 
+        let waitUntil = idleUntil ?? Date().addingTimeInterval(idleWait)
+        let notIdle = groups.filter { scope != .warmOnly || warm.contains($0.g.rel) }
+            .flatMap(\.g.sessions).filter { isAlive($0.session.pid) && readiness(of: $0.session) != .idle }.count
+        if notIdle > 0 { let h = hooks.waitingForIdle; main { h(notIdle) } }
+
         let lock = NSLock()
         let done = DispatchGroup()
         for (g, branch, head) in groups {
             done.enter()
             DispatchQueue.global(qos: .userInitiated).async {
                 let p = self.moveRepo(g, branch: branch, head: head, ping: ping, scope: scope,
-                                      deadline: deadline, warm: warm)
+                                      deadline: deadline, waitUntil: waitUntil, warm: warm)
                 lock.lock()
                 result.moved += p.moved; result.skipped += p.skipped; result.ignored += p.ignored
                 lock.unlock()
@@ -98,7 +121,7 @@ final class HandoffEngine: @unchecked Sendable {
     }
 
     private func moveRepo(_ g: Handoff.RepoGroup, branch: String, head: String, ping: QPCRemote.Ping,
-                          scope: HandoffScope, deadline: Date, warm: Set<String>) -> Partial {
+                          scope: HandoffScope, deadline: Date, waitUntil: Date, warm: Set<String>) -> Partial {
         var out = Partial()
         let repo = g.toplevel
         let repoBase = g.base
@@ -132,7 +155,8 @@ final class HandoffEngine: @unchecked Sendable {
         }
         guard !movable.isEmpty else { return out }
 
-        // 3. QPC must have the repo — still no side effect on the Mac sessions.
+        // 3. QPC must have the repo — still no side effect on the Mac sessions. This is the slow
+        // step, so it runs while step 4 waits for the sessions to go idle.
         let url = remote.gitURL(moRoot: ping.moRoot, rel: g.rel)
         func prepare() throws {
             say("Preparing \(repoBase) on QPC…")
@@ -140,24 +164,38 @@ final class HandoffEngine: @unchecked Sendable {
             main { [hooks] in hooks.warmAdded(g.rel) }
             isWarm = true
         }
-        do {
-            try GitOps.ensureRemote(repo, url: url)
-            if !isWarm { try prepare() }
-        } catch {
-            skipAll(movable.map(\.gs), .inspectFailed(error.localizedDescription))
+        var prepareError: Error?
+        let preparing = DispatchGroup()
+        preparing.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try GitOps.ensureRemote(repo, url: url)
+                if !isWarm { try prepare() }
+            } catch { prepareError = error }
+            preparing.leave()
+        }
+
+        // 4. Wait until every session in the repo is idle. Nothing is signalled, snapshotted or sent
+        // before that; a repo moves whole or not at all.
+        let waitEnd = min(waitUntil, deadline)
+        let idle = awaitIdle(movable.map(\.gs), until: waitEnd)
+        preparing.wait()
+        if !idle.isEmpty {
+            for (gs, r) in idle { skipAll([gs], r) }
             return out
         }
+        if let e = prepareError { skipAll(movable.map(\.gs), .inspectFailed(e.localizedDescription)); return out }
         guard Date() < deadline else { skipAll(movable.map(\.gs), .pastDeadline); return out }
 
-        // 4. Stop the Mac sessions (point of no return for them).
+        // 5a. Stop the Mac sessions (point of no return for them).
         say("Stopping \(movable.count) session(s) in \(repoBase)…")
-        let (stopped, survivors) = stop(movable.map(\.gs))
+        let (stopped, survivors) = stop(movable.map(\.gs), waitUntil: waitEnd)
         for (gs, reason) in survivors { skipAll([gs], reason) }
         let live = movable.filter { m in stopped.contains { $0.session.sessionId == m.gs.session.sessionId } }
         guard !live.isEmpty else { return out }
         let liveGS = live.map(\.gs)
 
-        // 5. Snapshot, then push it (and its base) to refs/mo/* on QPC.
+        // 5b. Snapshot, then push it (and its base) to refs/mo/* on QPC.
         let snap: String
         do {
             snap = try GitOps.snapshot(repo)
@@ -289,19 +327,41 @@ final class HandoffEngine: @unchecked Sendable {
         return stats
     }
 
+    /// Polls (every `idlePoll`) until every live session in `gs` is idle at the same moment, or
+    /// `until` passes. Returns empty when all are ready; otherwise one skip reason per session and
+    /// nothing has been signalled. A session whose process is gone has nothing left to wait for.
+    private func awaitIdle(_ gs: [Handoff.GroupSession], until: Date) -> [(Handoff.GroupSession, SkipReason)] {
+        func check() -> [(Handoff.GroupSession, Handoff.Readiness)] {
+            gs.map { ($0, isAlive($0.session.pid) ? readiness(of: $0.session) : .idle) }
+        }
+        var last = check()
+        while last.contains(where: { $0.1 != .idle }) && Date() < until {
+            Thread.sleep(forTimeInterval: min(idlePoll, max(0, until.timeIntervalSinceNow)))
+            last = check()
+        }
+        guard last.contains(where: { $0.1 != .idle }) else { return [] }
+        return last.map { ($0.0, $0.1.skipReason ?? .siblingBusy) }
+    }
+
     /// SIGTERM, then wait up to `stopWait` for the pids to go. A pid that is already
     /// gone counts as stopped; one whose session file no longer names it isn't signalled.
-    private func stop(_ gs: [Handoff.GroupSession]) -> (stopped: [Handoff.GroupSession],
+    /// The status is read again immediately before each SIGTERM; a session that went busy in the
+    /// meantime is waited for (until `waitUntil`) and, failing that, left alone and skipped.
+    private func stop(_ gs: [Handoff.GroupSession], waitUntil: Date) -> (stopped: [Handoff.GroupSession],
                                                         survivors: [(Handoff.GroupSession, SkipReason)]) {
         var waiting: [Handoff.GroupSession] = []
         var stopped: [Handoff.GroupSession] = []
         var survivors: [(Handoff.GroupSession, SkipReason)] = []
+        // Everything idle at one instant, before the first signal goes out.
+        let notReady = awaitIdle(gs, until: waitUntil)
+        if !notReady.isEmpty { return ([], notReady) }
         for g in gs {
             let s = g.session
             if !isAlive(s.pid) { stopped.append(g); continue }
             guard Handoff.sessionFileMatches(pid: s.pid, sessionId: s.sessionId, dir: sessionsDir) else {
                 survivors.append((g, .sessionChanged)); continue
             }
+            if let why = awaitIdle([g], until: waitUntil).first?.1 { survivors.append((g, why)); continue }
             terminate(s.pid)
             waiting.append(g)
         }
