@@ -229,7 +229,7 @@ enum Handoff {
         var skipped: [SkippedSession] = []
         for s in sessions {
             guard relativeToHome(s.cwd, home: home) != nil else {
-                skipped.append(.init(s, .outsideHome)); continue
+                skipped.append(.init(s, resolved(s.cwd) == resolved(home) ? .homeItself : .outsideHome)); continue
             }
             guard let top = toplevelOf(s.cwd) else {
                 skipped.append(.init(s, .notARepo)); continue
@@ -361,7 +361,7 @@ enum HandoffScope: Equatable {
 }
 
 enum SkipReason: Codable, Equatable {
-    case outsideHome, notARepo, noCommits, detachedHead
+    case outsideHome, homeItself, notARepo, noCommits, detachedHead
     case operationInProgress(String)
     case dirtySubmodules([String])
     case lfsChanges([String])
@@ -373,10 +373,16 @@ enum SkipReason: Codable, Equatable {
     /// Idle itself, but another session in the same repo was still working: a repo moves whole or not at all.
     case siblingBusy
     case inspectFailed(String)
+    /// The pre-stop snapshot failed: first line of git's error, and whether it smells like an online-only file.
+    /// Nothing was stopped.
+    case unreadableRepo(String, onlineOnlyHint: Bool)
+    /// Online-only (dataless) files found before waiting for anything. Nothing was stopped.
+    case onlineOnlyFiles(count: Int, first: String)
 
     var text: String {
         switch self {
         case .outsideHome: return "outside your home folder"
+        case .homeItself: return "in your home folder itself, not inside a repo"
         case .notARepo: return "not in a git repository"
         case .noCommits: return "repository has no commits yet"
         case .detachedHead: return "detached HEAD"
@@ -393,6 +399,11 @@ enum SkipReason: Codable, Equatable {
         case .pastDeadline: return "ran out of time"
         case .sessionChanged: return "session file changed before it could be stopped"
         case .inspectFailed(let m): return "couldn't inspect the repo (\(m))"
+        case .unreadableRepo(let m, let hint):
+            return "couldn't read the repo, so nothing was stopped: \(m)"
+                + (hint ? "; files may be online-only in Google Drive. Make them available offline, or keep the repo on local disk." : "")
+        case .onlineOnlyFiles(let n, let first):
+            return "\(n) file(s) are online-only in Google Drive (e.g. \(first)); make the repo available offline first. Nothing was stopped."
         }
     }
 }
@@ -425,6 +436,8 @@ struct MovedSession: Codable, Equatable {
     /// for the user to accept its one-time folder-trust prompt) or "failed".
     var status: String
     var error: String?
+    /// Something worth knowing about how this one was moved (shown under it in the summary).
+    var note: String?
 }
 
 struct IgnoredStats: Codable, Equatable {

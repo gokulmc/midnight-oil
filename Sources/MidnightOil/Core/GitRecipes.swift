@@ -194,24 +194,39 @@ enum GitOps {
     }
 
     /// Tree of the whole worktree (untracked-but-not-ignored files included) built in a
-    /// temp index, so HEAD, branches and the real index never move.
-    static func worktreeTree(_ repo: String) throws -> String {
-        try withTempIndex { env in
-            try must(repo, ["read-tree", "HEAD"], env: env)
-            try must(repo, ["add", "-A"], env: env, timeout: 120)
-            let t = lastLine(try must(repo, ["write-tree"], env: env))
+    /// temp index, so HEAD, branches and the real index never move. `budget` bounds the whole
+    /// build (each git call gets what is left of it), and every call goes through `SleepHold.shell`
+    /// with a timeout, so an unreadable file (an online-only Google Drive file) can't hang it.
+    static func worktreeTree(_ repo: String, budget: TimeInterval = 120) throws -> String {
+        let t0 = Date()
+        func left() -> TimeInterval { max(1, budget - Date().timeIntervalSince(t0)) }
+        return try withTempIndex { env in
+            try must(repo, ["read-tree", "HEAD"], env: env, timeout: min(60, left()))
+            try must(repo, ["add", "-A"], env: env, timeout: left())
+            let t = lastLine(try must(repo, ["write-tree"], env: env, timeout: min(60, left())))
             guard isSHA(t) else { throw Failure(message: "write-tree gave \(t)") }
             return t
         }
     }
 
+    /// A worktree snapshot: the tree, and a commit (parent = HEAD) holding it. Not on any branch.
+    struct Snapshot: Equatable {
+        let tree: String
+        let commit: String
+    }
+
+    static func snapshotWithTree(_ repo: String, budget: TimeInterval = 60) throws -> Snapshot {
+        let t0 = Date()
+        let tree = try worktreeTree(repo, budget: budget)
+        let c = lastLine(try must(repo, ["commit-tree", tree, "-p", "HEAD", "-m", "mo snapshot"],
+                                  env: identity("mo@local"), timeout: max(1, min(30, budget - Date().timeIntervalSince(t0)))))
+        guard isSHA(c) else { throw Failure(message: "commit-tree gave \(c)") }
+        return Snapshot(tree: tree, commit: c)
+    }
+
     /// A commit (parent = HEAD) holding the whole worktree. Not on any branch.
     static func snapshot(_ repo: String) throws -> String {
-        let tree = try worktreeTree(repo)
-        let c = lastLine(try must(repo, ["commit-tree", tree, "-p", "HEAD", "-m", "mo snapshot"],
-                                  env: identity("mo@local")))
-        guard isSHA(c) else { throw Failure(message: "commit-tree gave \(c)") }
-        return c
+        try snapshotWithTree(repo, budget: 120).commit
     }
 
     static func setRef(_ repo: String, _ ref: String, _ sha: String) throws {
@@ -380,5 +395,52 @@ enum IgnoredFilter {
                                   "--directory", "-z"], timeout: 120, trim: false)
         guard r.status == 0 else { throw GitOps.Failure(message: "ls-files: \(r.out.prefix(200))") }
         return filter(entries: r.out.split(separator: "\0").map(String.init), root: repo)
+    }
+}
+
+
+// MARK: - Online-only (dataless) files
+
+/// Files that exist only in the cloud (Google Drive for desktop under ~/Library/CloudStorage).
+/// Reading one blocks until it downloads and can time out, which makes `git add` fail.
+/// `lstat` on such a file is instant and does not download it, so the flag is checked that way.
+enum Dataless {
+    /// `SF_DATALESS` in `st_flags`.
+    static let flag: UInt32 = 0x4000_0000
+
+    /// `st_flags` of `path` via lstat, nil when it can't be stat'ed. Injected in tests.
+    typealias Flags = (String) -> UInt32?
+    static let lstatFlags: Flags = { path in
+        var st = stat()
+        return lstat(path, &st) == 0 ? st.st_flags : nil
+    }
+
+    static func isDataless(_ flags: UInt32?) -> Bool { (flags ?? 0) & flag != 0 }
+
+    /// The entries of `paths` (relative to `root`) whose flags say dataless, in order.
+    static func find(paths: [String], root: String, flags: Flags = lstatFlags) -> [String] {
+        paths.filter { !$0.isEmpty && isDataless(flags(root + "/" + $0)) }
+    }
+
+    enum Scan: Equatable {
+        case clean
+        case dataless(count: Int, first: String)
+        /// The listing failed or timed out; the snapshot guard in the engine still protects.
+        case unknown(String)
+    }
+
+    /// `git ls-files -z --cached --others --exclude-standard`, then lstat each one.
+    static func scan(repo: String, timeout: TimeInterval = 30, flags: Flags = lstatFlags) -> Scan {
+        let r = GitOps.run(repo, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                           timeout: timeout, trim: false)
+        guard r.status == 0 else { return .unknown(String(r.out.prefix(200))) }
+        let hits = find(paths: r.out.split(separator: "\0").map(String.init), root: repo, flags: flags)
+        guard let first = hits.first else { return .clean }
+        return .dataless(count: hits.count, first: first)
+    }
+
+    /// Is the repo inside `root` (default `~/Library/CloudStorage`)? Symlinks resolved on both sides.
+    static func isUnderCloudStorage(_ repo: String, root: String) -> Bool {
+        Handoff.isInside(Handoff.resolved(repo), prefix: Handoff.resolved(root))
     }
 }

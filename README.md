@@ -128,25 +128,47 @@ snapshot):
 1. Preflight: Tailscale is running (it runs `tailscale up` once if stopped), QPC
    answers over ssh, tmux is installed there and **Claude is logged in there**. Any
    failure shows an alert and changes nothing.
-2. Skips, with a reason, before anything is stopped: not a git repo, outside `$HOME`,
-   no commits, detached HEAD, merge/rebase/cherry-pick in progress, dirty submodules,
-   changed Git LFS files, no saved conversation, or the repo already has sessions on QPC.
+2. Skips, with a reason, before anything is stopped: not a git repo, outside `$HOME` (a
+   session whose cwd *is* `$HOME` gets its own reason, "in your home folder itself, not inside a
+   repo"), no commits, detached HEAD, merge/rebase/cherry-pick in progress, dirty submodules,
+   changed Git LFS files, no saved conversation, the repo already has sessions on QPC, or
+   online-only Google Drive files (see "Google Drive repos" below).
 3. Wait for every session in the repo to be idle (see below), with QPC's first clone running
-   in parallel. Then SIGTERM each session (up to 10 s to exit).
-4. Snapshot the whole worktree, uncommitted and untracked files included, into a
-   commit built in a temporary index. HEAD, your branches and the real index never
-   move. The snapshot lives only at `refs/mo/<sessionId>`.
-5. `git push` of that snapshot straight to QPC over the tailnet, only into `refs/mo/*`.
+   in parallel.
+4. **Snapshot before stop.** While the sessions are still running and idle, take the full
+   snapshot (S1: the whole worktree, uncommitted and untracked files included, as a tree and a
+   commit built in a temporary index; about 60 s budget, every git call has a timeout). If S1
+   fails, the repo is skipped and **nothing is stopped**: "couldn't read the repo, so nothing was
+   stopped: <first line of git's error>". Only after S1 succeeds are the idle states re-checked
+   and each session sent SIGTERM (up to 10 s to exit).
+5. Snapshot again (S2) now that nothing is writing, and use it. If S2 fails, S1 is used (the
+   session was idle at S1, so the gap is seconds) and the summary says "used the pre-stop
+   snapshot; the post-stop one failed: …". HEAD, your branches and the real index never move.
+   The snapshot lives only at `refs/mo/<sessionId>`.
+6. `git push` of that snapshot straight to QPC over the tailnet, only into `refs/mo/*`.
    **Nothing goes to GitHub.** The only GitHub traffic is QPC making its first clone of
    a repo, using its own `gh` login.
-6. Git-ignored files (`.env`, `*.local.json`, …) are rsynced to QPC. Regenerable
+7. Git-ignored files (`.env`, `*.local.json`, …) are rsynced to QPC. Regenerable
    directories are left out (`node_modules`, `.venv`, `venv`, `__pycache__`, `.next`,
    `.turbo`, `dist`, `build`, `.build`, `DerivedData`, `Pods`, `target`, `.gradle`,
    `.terraform`, `.DS_Store`, `.stversions`), files over 50 MiB are skipped, and so is
    any directory entry whose contents total over 200 MiB. The summary lists what was left out.
-7. The conversation transcript is copied to QPC and QPC runs, detached under
+8. The conversation transcript is copied to QPC and QPC runs, detached under
    `systemd-run --user`, `claude --resume <id> --fork-session --remote-control "qpc · <name>"`
    in tmux `mo-<slug>`. The fork gets a new session id; it holds the full history.
+
+**Google Drive repos.** A repo under `~/Library/CloudStorage/` (Google Drive for desktop) can hold
+files that are online-only ("dataless": `ls -lO` shows `compressed,dataless`). Reading one blocks
+until it downloads and can time out, which makes `git add` fail. A real move once stopped a session
+and then failed its snapshot on such a file, so now: (1) before waiting for anything, the repo's
+tracked and untracked-but-not-ignored files (`git ls-files -z --cached --others --exclude-standard`,
+30 s timeout) are `lstat`ed for the `SF_DATALESS` flag (`st_flags & 0x40000000`; `lstat` is instant
+and downloads nothing), and any hit skips the repo: "N file(s) are online-only in Google Drive
+(e.g. <path>); make the repo available offline first. Nothing was stopped."; if the listing times
+out the move carries on; (2) the pre-stop snapshot (step 4) catches whatever is left, and a git
+error that mentions a timeout or a dataless file adds "files may be online-only in Google Drive.
+Make them available offline, or keep the repo on local disk." Make the folder "Available offline"
+in Finder, or keep the repo on local disk.
 
 **A session mid-turn is never signalled.** SIGTERM would kill the command it is running (a
 real move once did, "Exit code 137"), so a move waits for the session to finish its turn
@@ -428,6 +450,15 @@ back. With `--idle-wait-seconds 5` and a 60 s sleep the move was skipped with th
 the claude process was never signalled (no `refs/mo`, nothing on QPC), and the sleep finished
 with `SLEPT60`. Not observed live: `waiting` (the test Claude ran in auto mode and never asked
 for permission; covered by unit tests only).
+
+**Unreadable repo, observed (headless, real `claude` 2.1.319 in a pty, throwaway repo under `~/mo-test`):**
+an untracked file was made unreadable (`chmod 000`) so `git add` fails, and the idle session was moved.
+The pre-stop snapshot failed, the repo was skipped with "couldn't read the repo, so nothing was
+stopped: git add: error: open("secret.txt"): Permission denied", and the claude pid was still alive
+and idle (no `refs/mo`). After `chmod 644` the same command moved it (the log shows "Checking…"
+before "Stopping…"), and `to-mac` brought it back. The Google Drive case itself (an online-only file
+that times out) is covered by unit tests with a failing/injected snapshot and stat; a read-only
+`lstat` survey of a real Drive repo found its online-only files without downloading any.
 
 **Compute on QPC, not yet observed:** a real Claude session resumed on QPC (QPC wasn't
 logged in when this was built), so `--resume --fork-session --remote-control`, the

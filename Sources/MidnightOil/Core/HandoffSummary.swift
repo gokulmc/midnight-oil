@@ -35,7 +35,10 @@ enum HandoffSummary {
         let bad = r.moved.filter { $0.status == "failed" }
         if !ok.isEmpty {
             lines.append("Now on QPC:")
-            lines += ok.map { "  • \(label($0.name, $0.repo))  (mo-\($0.slug)\($0.status == "starting" ? ", still starting" : ""))" }
+            for m in ok {
+                lines.append("  • \(label(m.name, m.repo))  (mo-\(m.slug)\(m.status == "starting" ? ", still starting" : ""))")
+                if let n = m.note { lines.append("    \(n)") }
+            }
         }
         if !trust.isEmpty {
             lines.append("")

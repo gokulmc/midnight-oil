@@ -7,9 +7,12 @@
 // on QPC running meanwhile, and re-reads the status right before each SIGTERM.
 //
 // Order of risk: everything that can fail without side effects (inspection, transcript
-// lookup, the first clone on QPC) happens BEFORE a Mac session is stopped. After the
-// stop, a failure is reported as `failed` so the summary can say the session is now
-// stopped and how to resume it here.
+// lookup, the online-only-file scan, the first clone on QPC, and a full PRE-STOP SNAPSHOT of the
+// worktree) happens BEFORE a Mac session is stopped. A repo whose files can't be read (an
+// online-only Google Drive file makes `git add` time out) is skipped with nothing stopped. The
+// snapshot is then taken again after the stop; if that one fails, the pre-stop one is used. After
+// the stop, a failure is reported as `failed` so the summary can say the session is now stopped
+// and how to resume it here.
 
 import Foundation
 
@@ -38,10 +41,20 @@ final class HandoffEngine: @unchecked Sendable {
     /// Injected so tests can't signal real processes.
     var terminate: (pid_t) -> Void = { _ = kill($0, SIGTERM) }
     var isAlive: (pid_t) -> Bool = { kill($0, 0) == 0 || errno == EPERM }
+    /// The full temp-index snapshot (tree + commit), about 60 s at most. Injected so tests can fail it.
+    var snapshotter: (String) throws -> GitOps.Snapshot = { try GitOps.snapshotWithTree($0, budget: 60) }
+    /// Repos under this folder are scanned for online-only files before anything else.
+    var cloudStorageRoot: String
+    var datalessScan: (String) -> Dataless.Scan = { Dataless.scan(repo: $0) }
+    /// Push of the snapshot to QPC. Injected so tests don't need a real ssh.
+    var pusher: (_ repo: String, _ head: String, _ snap: String, _ ids: [String]) throws -> Void = {
+        try GitOps.push($0, head: $1, snap: $2, sessionIds: $3)
+    }
 
     init(remote: QPCRemote, home: String = NSHomeDirectory()) {
         self.remote = remote
         self.home = home
+        self.cloudStorageRoot = home + "/Library/CloudStorage"
     }
 
     private func main(_ f: @escaping () -> Void) { DispatchQueue.main.async(execute: f) }
@@ -155,6 +168,14 @@ final class HandoffEngine: @unchecked Sendable {
         }
         guard !movable.isEmpty else { return out }
 
+        // 2b. Online-only files (Google Drive): cheap lstat scan, before anything slow or risky.
+        // A listing that fails or times out falls through; the pre-stop snapshot still protects.
+        if Dataless.isUnderCloudStorage(repo, root: cloudStorageRoot),
+           case .dataless(let n, let first) = datalessScan(repo) {
+            skipAll(movable.map(\.gs), .onlineOnlyFiles(count: n, first: first))
+            return out
+        }
+
         // 3. QPC must have the repo — still no side effect on the Mac sessions. This is the slow
         // step, so it runs while step 4 waits for the sessions to go idle.
         let url = remote.gitURL(moRoot: ping.moRoot, rel: g.rel)
@@ -185,9 +206,20 @@ final class HandoffEngine: @unchecked Sendable {
             return out
         }
         if let e = prepareError { skipAll(movable.map(\.gs), .inspectFailed(e.localizedDescription)); return out }
+
+        // 4b. Pre-stop snapshot S1, while the sessions are still running and idle. If the repo can't
+        // be read, nothing has been stopped yet and nothing ever will be.
+        say("Checking \(repoBase) can be read…")
+        let s1: GitOps.Snapshot
+        do { s1 = try snapshotter(repo) }
+        catch {
+            let full = error.localizedDescription
+            skipAll(movable.map(\.gs), .unreadableRepo(Self.firstLine(full), onlineOnlyHint: Self.looksOnlineOnly(full)))
+            return out
+        }
         guard Date() < deadline else { skipAll(movable.map(\.gs), .pastDeadline); return out }
 
-        // 5a. Stop the Mac sessions (point of no return for them).
+        // 5a. Stop the Mac sessions (point of no return for them). `stop` re-checks idle first.
         say("Stopping \(movable.count) session(s) in \(repoBase)…")
         let (stopped, survivors) = stop(movable.map(\.gs), waitUntil: waitEnd)
         for (gs, reason) in survivors { skipAll([gs], reason) }
@@ -195,10 +227,18 @@ final class HandoffEngine: @unchecked Sendable {
         guard !live.isEmpty else { return out }
         let liveGS = live.map(\.gs)
 
-        // 5b. Snapshot, then push it (and its base) to refs/mo/* on QPC.
-        let snap: String
+        // 5b. Snapshot S2 now that nothing is writing; fall back to S1 (the session was idle at S1 and
+        // the gap is seconds) if it fails. Then push it (and its base) to refs/mo/* on QPC.
+        var snap = s1.commit
+        var snapNote: String?
         do {
-            snap = try GitOps.snapshot(repo)
+            let s2 = try snapshotter(repo)
+            snap = s2.commit
+            if s2.tree != s1.tree { say("\(repoBase) changed between the pre-stop and post-stop snapshots; using the later one") }
+        } catch {
+            snapNote = "used the pre-stop snapshot; the post-stop one failed: \(Self.firstLine(error.localizedDescription))"
+        }
+        do {
             for l in live { try GitOps.setRef(repo, "refs/mo/\(l.gs.session.sessionId)", snap) }
         } catch { failAll(liveGS, "Snapshot failed: \(error.localizedDescription)"); return out }
 
@@ -206,11 +246,11 @@ final class HandoffEngine: @unchecked Sendable {
         say("Sending \(repoBase) to QPC…")
         let ids = live.map(\.gs.session.sessionId)
         do {
-            do { try GitOps.push(repo, head: head, snap: snap, sessionIds: ids) }
+            do { try pusher(repo, head, snap, ids) }
             catch where wasWarm {
                 // A warm repo that QPC no longer has (deleted by hand): re-prepare once.
                 try prepare()
-                try GitOps.push(repo, head: head, snap: snap, sessionIds: ids)
+                try pusher(repo, head, snap, ids)
             }
         } catch { failAll(liveGS, "Push to QPC failed: \(error.localizedDescription)"); return out }
 
@@ -233,7 +273,7 @@ final class HandoffEngine: @unchecked Sendable {
             let rcName = Handoff.rcName(sessionName: s.name, repoBase: repoBase)
 
             var m = MovedSession(sessionId: s.sessionId, name: s.name, repo: repo, slug: slug,
-                                 forkId: nil, status: "starting", error: nil)
+                                 forkId: nil, status: "starting", error: nil, note: snapNote)
             let rec = QPCSessionRecord(sessionId: s.sessionId, toplevel: repo, rel: g.rel, subdir: l.gs.subdir,
                                        cwd: s.cwd, branch: branch, base: head, snap: snap, slug: slug,
                                        rcName: rcName, name: s.name, movedAt: Date(), forkId: nil)
@@ -246,6 +286,20 @@ final class HandoffEngine: @unchecked Sendable {
             out.moved.append(m)
         }
         return out
+    }
+
+    /// First non-empty line of an error, without a trailing full stop.
+    static func firstLine(_ s: String) -> String {
+        var l = s.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty } ?? s
+        while l.hasSuffix(".") { l.removeLast() }
+        return l
+    }
+
+    /// Does this git error look like a file that couldn't be read because it is online-only?
+    static func looksOnlineOnly(_ s: String) -> Bool {
+        let l = s.lowercased()
+        return ["timed out", "timeout", "dataless"].contains { l.contains($0) }
     }
 
     enum StartOutcome: Equatable {

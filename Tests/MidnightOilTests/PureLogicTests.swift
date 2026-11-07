@@ -96,7 +96,10 @@ final class PureLogicTests: XCTestCase {
         let reasons = Dictionary(uniqueKeysWithValues: r.skipped.map { ($0.sessionId, $0.reason) })
         XCTAssertEqual(reasons["s4"], SkipReason.notARepo.text)
         XCTAssertEqual(reasons["s5"], SkipReason.outsideHome.text)
-        XCTAssertEqual(reasons["s6"], SkipReason.outsideHome.text, "the ~ session is skipped")
+        XCTAssertEqual(reasons["s6"], SkipReason.homeItself.text, "the ~ session is skipped, with its own wording")
+        XCTAssertEqual(SkipReason.homeItself.text, "in your home folder itself, not inside a repo")
+        XCTAssertEqual(SkipReason.outsideHome.text, "outside your home folder", "kept for genuinely outside paths")
+        XCTAssertNotEqual(reasons["s5"], reasons["s6"])
         XCTAssertFalse(r.skipped.contains { $0.failed }, "rule skips are not failures")
     }
 
