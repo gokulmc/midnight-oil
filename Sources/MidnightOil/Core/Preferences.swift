@@ -5,7 +5,7 @@ import Foundation
 /// roughly 90 minutes of runway after the guard fires.
 final class Preferences {
     static let shared = Preferences()
-    private let d = UserDefaults.standard
+    private let d: UserDefaults
 
     private enum Key {
         static let batteryFloor = "batteryFloor"
@@ -28,7 +28,10 @@ final class Preferences {
         static let qpcHost = "qpcHost"
     }
 
-    private init() {
+    /// `defaults` is injectable so the headless test mode (`--prefs-suite`) and unit tests can use a
+    /// private suite instead of the app's own domain.
+    init(defaults: UserDefaults = .standard) {
+        d = defaults
         d.register(defaults: [
             Key.batteryFloor: 25,
             Key.requireAdapter: false,

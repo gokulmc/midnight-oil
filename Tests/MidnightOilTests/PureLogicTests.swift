@@ -274,6 +274,63 @@ final class PureLogicTests: XCTestCase {
         XCTAssertNil(HandoffTestMode.argument("--cwd-prefix", in: ["--cwd-prefix"]))
     }
 
+    func testPrefsSuiteFlag() throws {
+        let suite = "com.gokulmc.midnightoil.unittest-\(UUID().uuidString.prefix(8))"
+        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        let standard = Preferences(defaults: UserDefaults(suiteName: suite + ".std")!)
+        defer { UserDefaults().removePersistentDomain(forName: suite + ".std") }
+
+        // No flag: the standard preferences object, untouched.
+        XCTAssertTrue(try HandoffTestMode.preferences(args: ["--handoff-test", "to-qpc"], standard: { standard }) === standard)
+
+        // With the flag: a different object backed by the suite; what it writes never reaches `standard`.
+        let args = ["--handoff-test", "to-qpc", "--prefs-suite", suite]
+        let p = try HandoffTestMode.preferences(args: args, standard: { standard })
+        XCTAssertFalse(p === standard)
+        p.warmRepos = ["mo-e2e/a"]
+        p.qpcHost = "x@y"
+        let rec = QPCSessionRecord(sessionId: "s1", toplevel: "/t", rel: "mo-e2e/a", subdir: "", cwd: "/t", branch: "main",
+                                   base: "b", snap: "s", slug: "a-s1", rcName: "qpc · a", name: "a", movedAt: Date(), forkId: nil)
+        p.qpcSessions = ["s1": rec]
+        XCTAssertEqual(standard.warmRepos, [])
+        XCTAssertEqual(standard.qpcHost, "q@qpc")
+        XCTAssertTrue(standard.qpcSessions.isEmpty)
+        // A second open of the same suite sees the data (it really is persisted there)...
+        let again = try HandoffTestMode.preferences(args: args, standard: { standard })
+        XCTAssertEqual(again.warmRepos, ["mo-e2e/a"])
+        XCTAssertEqual(again.qpcSessions.keys.sorted(), ["s1"])
+        // ... and a fresh suite starts empty with the default host.
+        let other = try HandoffTestMode.preferences(args: ["--prefs-suite", suite + "-other"], standard: { standard })
+        defer { UserDefaults().removePersistentDomain(forName: suite + "-other") }
+        XCTAssertEqual(other.warmRepos, [])
+        XCTAssertEqual(other.qpcHost, "q@qpc")
+
+        // Refusals: never a silent fallback to the real domain.
+        for bad in [[ "--prefs-suite" ], ["--prefs-suite", ""], ["--prefs-suite", "com.gokulmc.midnightoil"],
+                    ["--prefs-suite", "NSGlobalDomain"], ["--prefs-suite", "a b"], ["--prefs-suite", "a/b"]] {
+            XCTAssertThrowsError(try HandoffTestMode.preferences(args: bad, standard: { standard }), "\(bad)")
+        }
+        XCTAssertNil(HandoffTestMode.suiteRefusal("com.gokulmc.midnightoil.e2e"))
+    }
+
+    func testHostFlag() throws {
+        let d = UserDefaults(suiteName: "com.gokulmc.midnightoil.unittest-host")!
+        defer { UserDefaults().removePersistentDomain(forName: "com.gokulmc.midnightoil.unittest-host") }
+        let prefs = Preferences(defaults: d)
+        XCTAssertEqual(try HandoffTestMode.host(args: [], prefs: prefs), "q@qpc", "pref default")
+        prefs.qpcHost = "u@pref-host"
+        XCTAssertEqual(try HandoffTestMode.host(args: ["--handoff-test", "to-mac"], prefs: prefs), "u@pref-host")
+        XCTAssertEqual(try HandoffTestMode.host(args: ["--host", "q@qpc-nonexistent"], prefs: prefs), "q@qpc-nonexistent", "flag wins")
+        XCTAssertEqual(prefs.qpcHost, "u@pref-host", "the override is for this run only; the pref is not rewritten")
+        for bad in [["--host"], ["--host", ""], ["--host", "qpc"], ["--host", "-oProxyCommand=x@y"], ["--host", "q@qpc; rm -rf /"]] {
+            XCTAssertThrowsError(try HandoffTestMode.host(args: bad, prefs: prefs), "\(bad)")
+        }
+        // A bad pref with no flag is also refused.
+        prefs.qpcHost = "nonsense"
+        XCTAssertThrowsError(try HandoffTestMode.host(args: [], prefs: prefs))
+        XCTAssertEqual(try HandoffTestMode.host(args: ["--host", "q@qpc"], prefs: prefs), "q@qpc", "flag rescues a bad pref")
+    }
+
     // MARK: summaries
 
     func testSummaries() {

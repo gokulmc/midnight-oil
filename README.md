@@ -241,11 +241,63 @@ with the hold off. It moves only repos QPC has already cloned (a first clone won
 in the 45 s window), pushes the result to the phone feed if that's on, then sleeps.
 
 **Testing it safely:** `MidnightOil --handoff-test to-qpc|to-mac --cwd-prefix <dir>
-[--deadline-seconds N] [--idle-wait-seconds N]` runs a move or return with no UI, restricted to sessions and
-records inside `<dir>`, and prints JSON. It refuses `$HOME`, `/`, anything containing
+[--deadline-seconds N] [--idle-wait-seconds N] [--prefs-suite <name>] [--host <user@host>]` runs a move or
+return with no UI, restricted to sessions and records inside `<dir>`, and prints JSON. `--prefs-suite` keeps
+the run's records, warm-repo list and QPC host in that `UserDefaults` suite instead of the app's own
+`com.gokulmc.midnightoil` domain (refused if it names that domain; a flag with no value is an error, never a
+silent fallback); `--host` overrides `qpcHost` for the run only, checked by the same `user@host` rule. It refuses `$HOME`, `/`, anything containing
 `$HOME`, and anything touching `~/Code`. `swift test` covers the logic;
 `MO_LIVE_QPC=1 swift test --filter LiveQPCTests` exercises the real ssh/rsync/git
 plumbing against QPC with a throwaway repo and no Claude session.
+
+---
+
+## Testing
+
+```bash
+swift test                          # unit tests: pure logic, git recipes, engine against a fake QPC
+python3 scripts/qpc/test_mo_remote.py
+scripts/e2e.sh [--build] [--with-tailscale-down] [--keep-logs]
+```
+
+`scripts/e2e.sh` is the end-to-end regression test for "Compute on QPC". It runs the headless
+`--handoff-test` binary from `Midnight Oil.app` (pass `--build` to run `./build.sh` first; it refuses a binary
+older than `Sources/` or `scripts/qpc/mo-remote`) against the **real QPC** (`q@qpc` over Tailscale SSH) with
+**real interactive `claude` sessions** driven in a pty (`scripts/e2e/ptyclaude.py`: env scrubbed of
+`CLAUDE*`/`ANTHROPIC_*`/`AI_AGENT`, trust and MCP prompts answered, permission prompts approved). It prints a
+PASS/FAIL table and exits non-zero on any failure. It never uses the GUI and does not touch the running app: it
+always passes `--prefs-suite com.gokulmc.midnightoil.e2e` and `--cwd-prefix /Users/gokulmc/mo-e2e`.
+
+| Case | Checks |
+|---|---|
+| `preflight` | the built bundle carries the repo's helper; the app installs/upgrades it over ssh; `ping` shows the bundled `VERSION`, tmux, `claudeLoggedIn` true (aborts the run with a clear message if not logged in) |
+| `move-basic` | a `dirty` repo (modified, deleted, renamed, untracked, ignored `.env.local` and `node_modules/x.js`, session cwd in `src/`), a `clean` repo, a `two` repo with two sessions in one cwd and a non-repo `plain` session: `to-qpc` exits 0, repo sessions' pids are gone, `plain` is alive with the not-a-repo reason, QPC `git status --porcelain` equals the Mac's per repo, `.env.local` arrived and `node_modules` did not, `tmux mo-*` runs with fork ids, Mac HEAD/branches unchanged |
+| `context` | in the dirty session's QPC tmux: it answers the codeword it was told on the Mac; then creates `from_qpc.txt`, edits `.env.local` and runs `git commit -am "qpc commit"` |
+| `return` | `to-mac`: tmux gone, the commit, `from_qpc.txt` and the `.env.local` edit are on the Mac, the fork transcript is in the Mac's encoded dir, `refs/mo/*` cleaned except the deliberate `-premac`, and `claude --resume <fork> -p` from the Mac answers the codeword |
+| `dirty-mac-refusal` | move `clean` again, edit the Mac copy, `to-mac` skips with "Mac changed since handoff", QPC still runs it, the edit is intact; revert and `to-mac` restores it |
+| `busy-wait` | a session mid `sleep 20 && echo SLEPT-<n>`: `to-qpc` waits, the transcript has the output and no 137, then it moves and comes back |
+| `busy-timeout` | a `sleep 60` with `--idle-wait-seconds 5`: skipped with the busy reason, pid alive, nothing on QPC, the sleep completes |
+| `unreachable` | `--host q@qpc-nonexistent`: preflight error, session not stopped, no git remote or `refs/mo` added |
+| `unreadable` | an untracked `chmod 000` file: skipped with "couldn't read the repo, so nothing was stopped", pid alive; after `chmod 644` it moves and comes back |
+| `kill-mid-handoff` | the headless process is SIGKILLed about 50 ms after the adopt ssh appears (`scripts/e2e/killwatch.py`): the pending record is in the prefs, QPC runs the session, a later `to-mac` restores it and clears the record |
+| `tailscale-down` | only with `--with-tailscale-down`: `Tailscale down`, then `to-qpc` must bring it up and succeed. Tailscale is always restored (also on abort). Off by default because it briefly drops the tailnet |
+| `cleanup` | after the trap has run: nothing left on either side (below) |
+
+Cases 7 and 8 share one session, so `unreachable` runs before `unreadable`.
+
+**Cost.** About 4 to 5 minutes (the 60 s sleep in `busy-timeout` is the floor). 11 small Claude turns
+(`Reply with just OK.`-sized; 12 with `--with-tailscale-down`): 8 typed into local sessions, 2 into the QPC tmux
+session, 1 `claude -p`. The summary line prints the count.
+
+**Cleanup** (a trap, also on Ctrl-C and failures, and once before the run in case a previous run crashed):
+it signals only pids it started (each re-checked against its command line first), kills the QPC tmux sessions
+of this run, removes `~/mo-e2e` and `~/mo/mo-e2e` on QPC, this run's QPC state, staging, log and lock files,
+`*mo-e2e*` transcript dirs and `session-env`/`file-history` of its sessions on both sides, the `mo-e2e` project
+entries of QPC's `~/.claude.json` (under the helper's own lock), and the prefs suite; then a `cleanup` case in
+the table proves it. Logs go to `/tmp/mo-e2e-<uid>/run-*` and are kept only when the run fails (or with
+`--keep-logs`). Not removed: lines the sessions added to `~/.claude/history.jsonl`, and the `mo-e2e` trust
+entries in the **Mac's** `~/.claude.json` — live Claude sessions rewrite that file constantly, so editing it
+risks losing your real settings; the stale entries are harmless.
 
 ---
 
@@ -396,7 +448,7 @@ Core/
   QPCRemote.swift      Tailscale preflight, ssh to mo-remote, helper install, rsync
   HandoffEngine.swift  orchestration: Mac -> QPC and back
   HandoffSummary.swift wording of the result alerts
-  HandoffTestMode.swift --handoff-test headless runner and its safety guard
+  HandoffTestMode.swift --handoff-test headless runner, its safety guard, --prefs-suite / --host
 Monitors/
   PowerMonitor.swift            IOKit power sources
   ThermalMonitor.swift          thermalState with a 60s dwell
@@ -409,6 +461,7 @@ UI/
 scripts/qpc/
   mo-remote            the QPC-side helper (python3, JSON in/out), installed over ssh
   test_mo_remote.py    stdlib tests for it: python3 scripts/qpc/test_mo_remote.py
+scripts/e2e.sh         end-to-end regression against the real QPC (see Testing); helpers in scripts/e2e/
 Tests/MidnightOilTests/  swift test: pure logic, git recipes end to end, engine with a fake QPC
 ```
 

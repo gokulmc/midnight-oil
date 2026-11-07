@@ -1,6 +1,9 @@
 // Headless handoff runner for safe end-to-end testing:
 //   MidnightOil --handoff-test to-qpc|to-mac --cwd-prefix <abs path> [--deadline-seconds N]
 //                        [--idle-wait-seconds N]   (default 120; to-qpc only)
+//                        [--prefs-suite <name>]    (read/write records, warmRepos and qpcHost in this
+//                                                   UserDefaults suite instead of the app's own domain)
+//                        [--host <user@host>]      (use this QPC host for the run instead of the pref)
 //
 // It only ever touches sessions/records whose cwd is inside --cwd-prefix, and the
 // prefix is refused if it could reach real work (home, /, anything containing or
@@ -33,6 +36,44 @@ enum HandoffTestMode {
         return args[i + 1]
     }
 
+    /// Why the run can't be set up as asked.
+    struct SetupError: Error, Equatable { let message: String }
+
+    /// A suite name is a plain reverse-DNS-ish token, and never the app's own domain (that would be
+    /// the standard domain again, defeating the isolation), nor a global one.
+    static func suiteRefusal(_ name: String) -> String? {
+        let ok = !name.isEmpty && name.count <= 100
+            && name.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-")).contains($0) }
+        if !ok { return "invalid --prefs-suite “\(name)” (letters, digits, . _ - only)" }
+        let own = Bundle.main.bundleIdentifier ?? "com.gokulmc.midnightoil"
+        if name == own || name == "com.gokulmc.midnightoil" || name == "NSGlobalDomain" || name == "Apple Global Domain" {
+            return "refusing --prefs-suite \(name): that is the app's own preferences domain"
+        }
+        return nil
+    }
+
+    /// The preferences this run reads and writes: the suite named by `--prefs-suite`, else `standard`
+    /// (backward compatible). A `--prefs-suite` with no value is an error, never a silent fallback to
+    /// the real domain.
+    static func preferences(args: [String], standard: () -> Preferences = { Preferences.shared }) throws -> Preferences {
+        guard args.contains("--prefs-suite") else { return standard() }
+        guard let name = argument("--prefs-suite", in: args) else { throw SetupError(message: "--prefs-suite needs a name") }
+        if let why = suiteRefusal(name) { throw SetupError(message: why) }
+        guard let d = UserDefaults(suiteName: name) else { throw SetupError(message: "can't open the prefs suite “\(name)”") }
+        return Preferences(defaults: d)
+    }
+
+    /// `--host` if given (validated like the pref), else the pref's `qpcHost`.
+    static func host(args: [String], prefs: Preferences) throws -> String {
+        var h = prefs.qpcHost
+        if args.contains("--host") {
+            guard let v = argument("--host", in: args) else { throw SetupError(message: "--host needs user@host") }
+            h = v
+        }
+        guard Handoff.isValidHost(h) else { throw SetupError(message: "invalid host: \(h)") }
+        return h
+    }
+
     /// Never returns.
     static func run(_ args: [String]) -> Never {
         func die(_ msg: String, _ code: Int32 = 2) -> Never {
@@ -40,14 +81,18 @@ enum HandoffTestMode {
             exit(code)
         }
         guard let mode = argument("--handoff-test", in: args), ["to-qpc", "to-mac"].contains(mode) else {
-            die("usage: MidnightOil --handoff-test to-qpc|to-mac --cwd-prefix <abs path> [--deadline-seconds N] [--idle-wait-seconds N]")
+            die("usage: MidnightOil --handoff-test to-qpc|to-mac --cwd-prefix <abs path> [--deadline-seconds N] [--idle-wait-seconds N] [--prefs-suite <name>] [--host <user@host>]")
         }
         let prefix = argument("--cwd-prefix", in: args)
         if let why = refusal(for: prefix) { die(why) }
         let seconds = argument("--deadline-seconds", in: args).flatMap(Double.init) ?? 300
         let idleWait = argument("--idle-wait-seconds", in: args).flatMap(Double.init) ?? 120
-        let prefs = Preferences.shared
-        guard let remote = QPCRemote(host: prefs.qpcHost) else { die("invalid qpcHost pref: \(prefs.qpcHost)") }
+        let prefs: Preferences
+        let host: String
+        do { prefs = try preferences(args: args); host = try Self.host(args: args, prefs: prefs) }
+        catch let e as SetupError { die(e.message) }
+        catch { die("\(error)") }
+        guard let remote = QPCRemote(host: host) else { die("invalid host: \(host)") }
 
         let scope = HandoffScope.cwdPrefix(prefix!)
         let engine = HandoffEngine(remote: remote)
