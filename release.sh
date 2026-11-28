@@ -33,7 +33,7 @@ security find-identity -v -p codesigning | grep -qF "$DEVELOPER_ID" \
 
 echo "==> Midnight Oil $VERSION (build $(mo_build_number)): universal build"
 swift build -c release --arch arm64 --arch x86_64
-BIN="$REPO_ROOT/.build/apple/Products/Release/$MO_EXECUTABLE"
+BIN="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path 2>/dev/null)/$MO_EXECUTABLE"
 [[ -f "$BIN" ]] || { echo "ERROR: universal binary not found at $BIN" >&2; exit 1; }
 ARCHS="$(lipo -info "$BIN")"
 echo "$ARCHS"
