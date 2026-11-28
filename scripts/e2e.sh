@@ -280,6 +280,8 @@ fi
 
 CLAUDE_BIN=$(command -v claude || true)
 [ -n "$CLAUDE_BIN" ] || CLAUDE_BIN=$(ls -d "$HOME"/.nvm/versions/node/*/bin/claude 2>/dev/null | tail -1 || true)
+# The VS Code extension bundles its own binary in a versioned folder (newest wins).
+[ -n "$CLAUDE_BIN" ] || CLAUDE_BIN=$(ls -d "$HOME"/.vscode/extensions/anthropic.claude-code-*/resources/native-binary/claude 2>/dev/null | sort -V | tail -1 || true)
 [ -n "$CLAUDE_BIN" ] || abort_run "can't find the claude binary on this Mac"
 
 # ---------------------------------------------------------------------------------- pre-clean
@@ -556,7 +558,14 @@ case_busy_timeout() {
   # the sleep completes (it was not killed)
   sess_wait b2 idle 150 || fail "b2 finished its turn" "never idle again"
   jsonl="$HOME/.claude/projects/$(encode_path "$d")/$sid.jsonl"
-  res=$(python3 "$E2E_DIR/transcript.py" results "$jsonl" "$mark" 2>&1 || echo '[]')
+  # Claude's status turns idle a moment before the tool result reaches the transcript file.
+  local tries=0
+  while :; do
+    res=$(python3 "$E2E_DIR/transcript.py" results "$jsonl" "$mark" 2>&1 || echo '[]')
+    [ "$res" != "[]" ] && break
+    tries=$((tries + 1)); [ "$tries" -ge 15 ] && break
+    sleep 1
+  done
   ne "the sleep completed: tool result contains $mark" "[]" "$res"
   lacks "no 'exit code 137'" "$res" "137"
   check "b2 is still alive and idle" pid_alive "$pid"

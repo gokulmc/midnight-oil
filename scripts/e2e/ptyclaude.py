@@ -48,6 +48,15 @@ def find_claude():
     for c in (os.path.expanduser("~/.local/bin/claude"), "/usr/local/bin/claude", "/opt/homebrew/bin/claude"):
         if os.access(c, os.X_OK):
             return c
+    # The VS Code extension bundles its own binary in a versioned folder that moves on every
+    # auto-update, so take the newest one rather than a path that goes stale.
+    def ver(path):
+        m = re.search(r"claude-code-([0-9.]+)", path)
+        return tuple(int(x) for x in m.group(1).split(".") if x.isdigit()) if m else ()
+    ext = glob.glob(os.path.expanduser("~/.vscode/extensions/anthropic.claude-code-*/resources/native-binary/claude"))
+    for c in sorted(ext, key=ver, reverse=True):
+        if os.access(c, os.X_OK):
+            return c
     sys.exit("ptyclaude: can't find the claude binary")
 
 
