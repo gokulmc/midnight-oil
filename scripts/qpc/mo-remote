@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""mo-remote: the QPC half of Midnight Oil's "move Claude sessions to QPC".
+"""mo-remote: the remote half of Midnight Oil's "Remote Compute" (moving Claude sessions
+to an always-on machine and back).
 
 Protocol: one JSON object on stdin ({"cmd": ...}), one JSON object on stdout
 ({"ok": true, ...} or {"ok": false, "error": ...}); exit 0 / 1. Midnight Oil
@@ -8,7 +9,7 @@ installs this file at ~/mo/bin/mo-remote and compares VERSION on every preflight
 Nothing here builds a shell string: every git/tmux/systemd call is an argv list,
 and every value from the Mac is validated before it touches a path or a command.
 
-Layout on QPC:  ~/mo/<rel>/        repo clones (never ~/code-mirror: that is Syncthing's)
+Layout on the remote machine:  ~/mo/<rel>/        repo clones (never ~/code-mirror: that is Syncthing's)
                 ~/mo/state/<sessionId>.json   one state file per moved session
                 ~/mo/log/<slug>.log           detached adopt logs
 
@@ -25,7 +26,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "7"
+VERSION = "8"
 
 HOME = os.path.expanduser("~")
 MO = os.environ.get("MO_ROOT") or os.path.join(HOME, "mo")
@@ -33,9 +34,26 @@ STATE_DIR = os.path.join(MO, "state")
 LOG_DIR = os.path.join(MO, "log")
 # Ignored files arrive here first and are merged into the repo after the snapshot is
 # applied: rsync'd straight into the repo they would look like untracked changes
-# (QPC's old .gitignore doesn't know about them yet) and the dirty check would refuse.
+# (the remote clone's old .gitignore doesn't know about them yet) and the dirty check would refuse.
 STAGING_DIR = os.path.join(MO, "staging")
-CLAUDE = os.environ.get("MO_CLAUDE") or os.path.join(HOME, ".local", "bin", "claude")
+
+
+def find_claude():
+    """The claude binary: MO_CLAUDE, else the usual install spots, else PATH. (ssh's
+    non-interactive PATH is minimal, so look in the common places first.)"""
+    env = os.environ.get("MO_CLAUDE")
+    if env:
+        return env
+    for c in (os.path.join(HOME, ".local", "bin", "claude"),
+              os.path.join(HOME, ".claude", "local", "claude"),
+              os.path.join(HOME, ".npm-global", "bin", "claude"),
+              "/opt/homebrew/bin/claude", "/usr/local/bin/claude"):
+        if os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return shutil.which("claude") or os.path.join(HOME, ".local", "bin", "claude")
+
+
+CLAUDE = find_claude()
 CLAUDE_JSON = os.environ.get("MO_CLAUDE_JSON") or os.path.join(HOME, ".claude.json")
 PROJECTS = os.environ.get("MO_PROJECTS") or os.path.join(HOME, ".claude", "projects")
 
@@ -172,8 +190,8 @@ def repo_dir(rel):
 
 
 def ident_env(index=None):
-    env = dict(os.environ, GIT_AUTHOR_NAME="mo", GIT_AUTHOR_EMAIL="mo@qpc",
-               GIT_COMMITTER_NAME="mo", GIT_COMMITTER_EMAIL="mo@qpc")
+    env = dict(os.environ, GIT_AUTHOR_NAME="mo", GIT_AUTHOR_EMAIL="mo@midnight-oil",
+               GIT_COMMITTER_NAME="mo", GIT_COMMITTER_EMAIL="mo@midnight-oil")
     if index:
         env["GIT_INDEX_FILE"] = index
     return env
@@ -231,7 +249,7 @@ def apply_snapshot(d, branch, base, snap):
         if snapshot_tree(d) == want:
             return "already-applied"
     if git(d, "status", "--porcelain").stdout.strip():
-        raise MoError("QPC worktree dirty, refusing")
+        raise MoError("remote worktree dirty, refusing")
     git(d, "checkout", "-q", "-B", branch, base)
     git(d, "read-tree", "-m", "-u", base, snap)
     git(d, "reset", "-q")
@@ -377,7 +395,7 @@ def pane_text(slug):
 
 
 def trust_message(cwd):
-    return "Claude on QPC is asking to trust %s: attach to the tmux session and accept once" % cwd
+    return "Claude on the remote machine is asking to trust %s: attach to the tmux session and accept once" % cwd
 
 
 def refresh_needs_trust(st):
@@ -508,7 +526,7 @@ def cmd_prepare(req):
             git(d, "init", "-q", "-b", branch)
         created = True
     git(d, "config", "user.name", "mo")
-    git(d, "config", "user.email", "mo@qpc")
+    git(d, "config", "user.email", "mo@midnight-oil")
     out = {"created": created}
     if note:
         out["note"] = note
@@ -621,7 +639,7 @@ def adopt_run(statefile):
             if alive:
                 run(["tmux", "kill-session", "-t", "=" + tmux_name(slug)])
             raise MoError("claude never started a session (%s)" %
-                          ("is Claude logged in on QPC?" if alive else "it exited at once"))
+                          ("is Claude logged in on this machine?" if alive else "it exited at once"))
         st.update(status="running", forkId=fork, error=None)
     except Exception as e:  # noqa: BLE001 - recorded, not raised: nobody is waiting
         st.update(status="failed", error=str(e))

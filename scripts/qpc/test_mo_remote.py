@@ -264,7 +264,7 @@ class Cli(unittest.TestCase):
         self.assertEqual((code, out["created"]), (0, True))
         d = os.path.join(os.environ["MO_ROOT"], rel)
         self.assertEqual(sh("git", "-C", d, "config", "user.name"), "mo")
-        self.assertEqual(sh("git", "-C", d, "config", "user.email"), "mo@qpc")
+        self.assertEqual(sh("git", "-C", d, "config", "user.email"), "mo@midnight-oil")
         code, out = cli({"cmd": "prepare", "rel": rel})
         self.assertEqual(out["created"], False)
 
