@@ -26,13 +26,13 @@ final class PureLogicTests: XCTestCase {
     }
 
     func testRCName() {
-        XCTAssertEqual(Handoff.rcName(sessionName: "Fix login", repoBase: "app"), "qpc · Fix login")
-        XCTAssertEqual(Handoff.rcName(sessionName: "  ", repoBase: "app"), "qpc · app")
-        XCTAssertEqual(Handoff.rcName(sessionName: "unknown", repoBase: "app"), "qpc · app")
+        XCTAssertEqual(Handoff.rcName(sessionName: "Fix login", repoBase: "app", remoteName: "qpc"), "qpc · Fix login")
+        XCTAssertEqual(Handoff.rcName(sessionName: "  ", repoBase: "app", remoteName: "qpc"), "qpc · app")
+        XCTAssertEqual(Handoff.rcName(sessionName: "unknown", repoBase: "app", remoteName: "home-server"), "home-server · app")
     }
 
     func testHostValidation() {
-        for ok in ["q@qpc", "q@qpc.ts.tacktyle.com", "a_b-c@10.0.0.1", "root@host-1"] {
+        for ok in ["q@qpc", "q@qpc.ts.example", "a_b-c@10.0.0.1", "root@host-1"] {
             XCTAssertTrue(Handoff.isValidHost(ok), ok)
         }
         for bad in ["", "qpc", "q@", "@qpc", "q@qpc; rm -rf /", "-oProxyCommand=x@y", "q@qpc extra", "q@@qpc",
@@ -293,7 +293,7 @@ final class PureLogicTests: XCTestCase {
                                    base: "b", snap: "s", slug: "a-s1", rcName: "qpc · a", name: "a", movedAt: Date(), forkId: nil)
         p.qpcSessions = ["s1": rec]
         XCTAssertEqual(standard.warmRepos, [])
-        XCTAssertEqual(standard.qpcHost, "q@qpc")
+        XCTAssertEqual(standard.qpcHost, "")
         XCTAssertTrue(standard.qpcSessions.isEmpty)
         // A second open of the same suite sees the data (it really is persisted there)...
         let again = try HandoffTestMode.preferences(args: args, standard: { standard })
@@ -303,7 +303,7 @@ final class PureLogicTests: XCTestCase {
         let other = try HandoffTestMode.preferences(args: ["--prefs-suite", suite + "-other"], standard: { standard })
         defer { UserDefaults().removePersistentDomain(forName: suite + "-other") }
         XCTAssertEqual(other.warmRepos, [])
-        XCTAssertEqual(other.qpcHost, "q@qpc")
+        XCTAssertEqual(other.qpcHost, "")
 
         // Refusals: never a silent fallback to the real domain.
         for bad in [[ "--prefs-suite" ], ["--prefs-suite", ""], ["--prefs-suite", "com.gokulmc.midnightoil"],
@@ -317,7 +317,7 @@ final class PureLogicTests: XCTestCase {
         let d = UserDefaults(suiteName: "com.gokulmc.midnightoil.unittest-host")!
         defer { UserDefaults().removePersistentDomain(forName: "com.gokulmc.midnightoil.unittest-host") }
         let prefs = Preferences(defaults: d)
-        XCTAssertEqual(try HandoffTestMode.host(args: [], prefs: prefs), "q@qpc", "pref default")
+        XCTAssertThrowsError(try HandoffTestMode.host(args: [], prefs: prefs), "no host stored and no --host: refused")
         prefs.qpcHost = "u@pref-host"
         XCTAssertEqual(try HandoffTestMode.host(args: ["--handoff-test", "to-mac"], prefs: prefs), "u@pref-host")
         XCTAssertEqual(try HandoffTestMode.host(args: ["--host", "q@qpc-nonexistent"], prefs: prefs), "q@qpc-nonexistent", "flag wins")
@@ -334,12 +334,13 @@ final class PureLogicTests: XCTestCase {
     // MARK: summaries
 
     func testSummaries() {
+        RemoteName.current = "qpc"
         var r = MoveResult()
         r.moved = [MovedSession(sessionId: "a", name: "Fix", repo: "/r/app", slug: "app-ab12", forkId: "f", status: "running", error: nil)]
         r.skipped = [SkippedSession(sessionId: "b", name: "", cwd: "/x/y", reason: "not in a git repository", failed: false)]
         r.ignored = [IgnoredStats(repo: "/r/app", files: 2, bytes: 2048, skipped: ["node_modules/ (denylist)"], error: nil)]
         let s = HandoffSummary.move(r)
-        XCTAssertEqual(s.title, "Moved 1 session to QPC")
+        XCTAssertEqual(s.title, "Moved 1 session to qpc")
         XCTAssertTrue(s.body.contains("mo-app-ab12"))
         XCTAssertTrue(s.body.contains("y: not in a git repository"))
         XCTAssertTrue(s.body.contains("node_modules/ (denylist)"))
@@ -351,13 +352,14 @@ final class PureLogicTests: XCTestCase {
     }
 
     func testNeedsTrustIsDistinctFromFailedAndRunning() {
+        RemoteName.current = "qpc"
         var r = MoveResult()
         r.moved = [MovedSession(sessionId: "a", name: "Fix", repo: "/r/app", slug: "app-ab12", forkId: nil,
                                 status: "needsTrust", error: "Claude on QPC is asking to trust /home/q/mo/r/app: attach")]
         let s = HandoffSummary.move(r)
         XCTAssertTrue(s.body.contains("folder-trust prompt"))
         XCTAssertFalse(s.body.contains("didn't start"), "needsTrust is not a failed start")
-        XCTAssertFalse(s.body.contains("Now on QPC"))
+        XCTAssertFalse(s.body.contains("Now on qpc"))
         XCTAssertTrue(r.hadFailure, "needs the user, so the headless run exits non-zero")
         XCTAssertNil(HandoffSummary.batteryPush(r))
     }

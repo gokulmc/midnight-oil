@@ -27,14 +27,14 @@ enum HandoffSummary {
 
     static func move(_ r: MoveResult) -> (title: String, body: String) {
         if let e = r.preflightError {
-            return ("Couldn't reach QPC", "\(e)\n\nNothing was stopped or changed.")
+            return ("Couldn't reach \(RemoteName.current)", "\(e)\n\nNothing was stopped or changed.")
         }
         var lines: [String] = []
         let ok = r.moved.filter { $0.status != "failed" && $0.status != "needsTrust" }
         let trust = r.moved.filter { $0.status == "needsTrust" }
         let bad = r.moved.filter { $0.status == "failed" }
         if !ok.isEmpty {
-            lines.append("Now on QPC:")
+            lines.append("Now on \(RemoteName.current):")
             for m in ok {
                 lines.append("  • \(label(m.name, m.repo))  (mo-\(m.slug)\(m.status == "starting" ? ", still starting" : ""))")
                 if let n = m.note { lines.append("    \(n)") }
@@ -42,13 +42,13 @@ enum HandoffSummary {
         }
         if !trust.isEmpty {
             lines.append("")
-            lines.append("On QPC, waiting for you to accept Claude's folder-trust prompt (attach once and choose Yes):")
+            lines.append("On \(RemoteName.current), waiting for you to accept Claude's folder-trust prompt (attach once and choose Yes):")
             lines += trust.map { "  • \(label($0.name, $0.repo))  (mo-\($0.slug)): \($0.error ?? "needs trust")" }
         }
         if !bad.isEmpty {
             lines.append("")
-            lines.append("Moved but didn't start on QPC:")
-            lines += bad.map { "  • \(label($0.name, $0.repo)): \($0.error ?? "unknown error"). Use “Bring sessions back to Mac” to recover the code." }
+            lines.append("Moved but didn't start on \(RemoteName.current):")
+            lines += bad.map { "  • \(label($0.name, $0.repo)): \($0.error ?? "unknown error"). Use “Bring Sessions Back to Mac” to recover the code." }
         }
         if !r.skipped.isEmpty {
             lines.append("")
@@ -63,15 +63,15 @@ enum HandoffSummary {
         }
         if lines.isEmpty { lines = ["Nothing to move."] }
         let title: String
-        if r.hadFailure { title = "Moved to QPC, with problems" }
+        if r.hadFailure { title = "Moved to \(RemoteName.current), with problems" }
         else if ok.isEmpty { title = "Nothing moved" }
-        else { title = "Moved \(ok.count) session\(ok.count == 1 ? "" : "s") to QPC" }
+        else { title = "Moved \(ok.count) session\(ok.count == 1 ? "" : "s") to \(RemoteName.current)" }
         return (title, lines.joined(separator: "\n"))
     }
 
     static func bringBack(_ r: BringBackResult) -> (title: String, body: String) {
         if let e = r.preflightError {
-            return ("Couldn't reach QPC", "\(e)\n\nNothing was changed.")
+            return ("Couldn't reach \(RemoteName.current)", "\(e)\n\nNothing was changed.")
         }
         var lines: [String] = []
         if !r.restored.isEmpty {
@@ -91,12 +91,12 @@ enum HandoffSummary {
         if !ig.isEmpty { lines.append(""); lines += ig }
         if !r.reconciled.isEmpty {
             lines.append("")
-            lines.append("Found \(r.reconciled.count) session(s) already running on QPC that this Mac had lost track of: "
+            lines.append("Found \(r.reconciled.count) session(s) already running on \(RemoteName.current) that this Mac had lost track of: "
                          + r.reconciled.joined(separator: ", "))
         }
         if r.droppedPending > 0 {
             lines.append("")
-            lines.append("Forgot \(r.droppedPending) half-finished move(s) that never reached QPC.")
+            lines.append("Forgot \(r.droppedPending) half-finished move(s) that never reached \(RemoteName.current).")
         }
         if lines.isEmpty { lines = ["Nothing to bring back."] }
         let title = r.hadFailure ? "Brought back, with problems"
@@ -109,6 +109,6 @@ enum HandoffSummary {
     static func batteryPush(_ r: MoveResult) -> String? {
         let names = r.moved.filter { $0.status != "failed" && $0.status != "needsTrust" }.map { label($0.name, $0.repo) }
         guard !names.isEmpty else { return nil }
-        return "Moved \(names.count) session\(names.count == 1 ? "" : "s") to QPC before sleeping: " + names.joined(separator: ", ")
+        return "Moved \(names.count) session\(names.count == 1 ? "" : "s") to \(RemoteName.current) before sleeping: " + names.joined(separator: ", ")
     }
 }

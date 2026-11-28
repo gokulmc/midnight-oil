@@ -268,7 +268,7 @@ enum GitOps {
         var errorDescription: String? {
             switch self {
             case .notOnBranch(let b): return "the Mac isn't on \(b) any more"
-            case .notFastForward(let b): return "QPC's \(b) isn't a fast-forward of the Mac's"
+            case .notFastForward(let b): return "\(RemoteName.current)'s \(b) isn't a fast-forward of the Mac's"
             case .macChanged: return "Mac changed since handoff"
             case .missingSnapshot: return "the handoff snapshot is missing on this Mac"
             case .failed(let m): return m
@@ -300,7 +300,7 @@ enum GitOps {
         // QPC publishes the commit its worktree sits on as refs/mo/<sid>-head, so this works
         // even when the branch itself was never moved there.
         let qhead = lastLine(try must(repo, ["rev-parse", "--verify", "refs/mo-qpc/\(backSid)-head^{commit}"]))
-        guard isSHA(back), isSHA(qhead) else { throw ReturnError.failed("QPC refs didn't arrive") }
+        guard isSHA(back), isSHA(qhead) else { throw ReturnError.failed("\(RemoteName.current) refs didn't arrive") }
 
         guard currentBranch(repo) == branch else { throw ReturnError.notOnBranch(branch) }
         guard run(repo, ["merge-base", "--is-ancestor", "HEAD", qhead]).status == 0 else {

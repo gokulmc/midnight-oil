@@ -180,7 +180,7 @@ final class HandoffEngine: @unchecked Sendable {
         // step, so it runs while step 4 waits for the sessions to go idle.
         let url = remote.gitURL(moRoot: ping.moRoot, rel: g.rel)
         func prepare() throws {
-            say("Preparing \(repoBase) on QPC…")
+            say("Preparing \(repoBase) on \(RemoteName.current)…")
             _ = try remote.prepare(rel: g.rel, originURL: GitOps.originURL(repo), branch: branch)
             main { [hooks] in hooks.warmAdded(g.rel) }
             isWarm = true
@@ -243,7 +243,7 @@ final class HandoffEngine: @unchecked Sendable {
         } catch { failAll(liveGS, "Snapshot failed: \(error.localizedDescription)"); return out }
 
         guard Date() < deadline else { failAll(liveGS, "Ran out of time before pushing"); return out }
-        say("Sending \(repoBase) to QPC…")
+        say("Sending \(repoBase) to \(RemoteName.current)…")
         let ids = live.map(\.gs.session.sessionId)
         do {
             do { try pusher(repo, head, snap, ids) }
@@ -252,7 +252,7 @@ final class HandoffEngine: @unchecked Sendable {
                 try prepare()
                 try pusher(repo, head, snap, ids)
             }
-        } catch { failAll(liveGS, "Push to QPC failed: \(error.localizedDescription)"); return out }
+        } catch { failAll(liveGS, "Push to \(RemoteName.current) failed: \(error.localizedDescription)"); return out }
 
         // 6. Git-ignored files (.env etc.) go to a staging dir that adopt merges in after the
         // snapshot is applied. Best effort: a failure costs these, never code.
@@ -263,14 +263,14 @@ final class HandoffEngine: @unchecked Sendable {
             let s = l.gs.session
             let qcwd = Handoff.qpcCwd(moRoot: ping.moRoot, rel: g.rel, subdir: l.gs.subdir)
             let enc = ping.projects + "/" + Handoff.encodePath(qcwd)
-            guard Date() < deadline else { failAll([l.gs], "Ran out of time before starting it on QPC"); continue }
+            guard Date() < deadline else { failAll([l.gs], "Ran out of time before starting it on \(RemoteName.current)"); continue }
             do {
                 try remote.push(paths: [l.t.jsonl] + (l.t.siblingDir.map { [$0] } ?? []), toDir: enc)
             } catch { failAll([l.gs], "Couldn't copy the conversation: \(error.localizedDescription)"); continue }
 
-            guard Date() < deadline else { failAll([l.gs], "Ran out of time before starting it on QPC"); continue }
+            guard Date() < deadline else { failAll([l.gs], "Ran out of time before starting it on \(RemoteName.current)"); continue }
             let slug = Handoff.slug(repoBase: repoBase, sessionId: s.sessionId)
-            let rcName = Handoff.rcName(sessionName: s.name, repoBase: repoBase)
+            let rcName = Handoff.rcName(sessionName: s.name, repoBase: repoBase, remoteName: remote.displayName)
 
             var m = MovedSession(sessionId: s.sessionId, name: s.name, repo: repo, slug: slug,
                                  forkId: nil, status: "starting", error: nil, note: snapNote)
@@ -325,21 +325,21 @@ final class HandoffEngine: @unchecked Sendable {
                                      macToplevel: rec.toplevel, macCwd: rec.cwd, name: rec.name)
             if a.alreadyRunning == true {
                 drop()
-                return .refused("tmux session mo-\(rec.slug) already exists on QPC")
+                return .refused("tmux session mo-\(rec.slug) already exists on \(RemoteName.current)")
             }
         } catch let f as QPCRemote.Failure {
             switch f {
             case .remote, .helperMissing:
                 // QPC said no (or never ran the helper): nothing started over there.
                 drop()
-                return .refused("QPC couldn't start it: \(f.localizedDescription)")
+                return .refused("\(RemoteName.current) couldn't start it: \(f.localizedDescription)")
             default:
-                return .unknown("Couldn't confirm QPC started it (\(f.localizedDescription)). It may be running there: "
-                                + "“Bring sessions back to Mac” will find it")
+                return .unknown("Couldn't confirm \(RemoteName.current) started it (\(f.localizedDescription)). It may be running there: "
+                                + "“Bring Sessions Back to Mac” will find it")
             }
         } catch {
-            return .unknown("Couldn't confirm QPC started it (\(error.localizedDescription)). It may be running there: "
-                            + "“Bring sessions back to Mac” will find it")
+            return .unknown("Couldn't confirm \(RemoteName.current) started it (\(error.localizedDescription)). It may be running there: "
+                            + "“Bring Sessions Back to Mac” will find it")
         }
         mainSync { hooks.recordAdded(rec) }   // confirmed: pending cleared
         return .started
@@ -498,17 +498,17 @@ final class HandoffEngine: @unchecked Sendable {
         do { try GitOps.macPrecheck(repo, sid: first.sessionId, branch: branch) }
         catch { fail(recs, error.localizedDescription, failed: false); return ([], skipped, []) }
 
-        say("Stopping QPC sessions in \((repo as NSString).lastPathComponent)…")
+        say("Stopping \(RemoteName.current) sessions in \((repo as NSString).lastPathComponent)…")
         var retired: [(rec: QPCSessionRecord, r: QPCRemote.RetireReply)] = []
         for rec in recs {
             do { retired.append((rec, try remote.retire(sessionId: rec.sessionId))) }
-            catch { fail([rec], "Couldn't stop it on QPC: \(error.localizedDescription)", failed: true) }
+            catch { fail([rec], "Couldn't stop it on \(RemoteName.current): \(error.localizedDescription)", failed: true) }
         }
         guard let last = retired.last else { return ([], skipped, []) }
         let okRecs = retired.map(\.rec)
 
         if last.r.branch != branch {
-            fail(okRecs, "On QPC the session moved to branch \(last.r.branch); its work is in refs/mo/\(last.rec.sessionId)-back on QPC", failed: true)
+            fail(okRecs, "On \(RemoteName.current) the session moved to branch \(last.r.branch); its work is in refs/mo/\(last.rec.sessionId)-back on \(RemoteName.current)", failed: true)
             return ([], skipped, [])
         }
         do {

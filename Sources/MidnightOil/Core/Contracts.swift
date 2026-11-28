@@ -71,7 +71,7 @@ struct ClaudeSession: Equatable, Identifiable {
     let kind: String
     let entrypoint: String
 
-    /// "~/tactyle" rather than the absolute path, for the menu.
+    /// "~/project" rather than the absolute path, for the menu.
     var displayPath: String {
         let home = NSHomeDirectory()
         return cwd.hasPrefix(home) ? "~" + cwd.dropFirst(home.count) : cwd
@@ -190,7 +190,7 @@ enum HoldError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .notAuthorized:
-            return "Midnight Oil can't change the sleep setting yet. Run scripts/install-sudoers.sh once to grant it."
+            return "Midnight Oil can't change the sleep setting yet. Choose “Set Up Sleep Permission…” in the menu to allow it."
         case .commandFailed(let code, let output):
             let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
             return "pmset failed (exit \(code))\(trimmed.isEmpty ? "" : ": \(trimmed)")"

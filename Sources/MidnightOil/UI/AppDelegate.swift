@@ -17,6 +17,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var state = GuardEngine.State()
 
     func applicationDidFinishLaunching(_ note: Notification) {
+        Preferences.shared.migrateComputeIfNeeded()
+        if Handoff.isValidHost(Preferences.shared.qpcHost) {
+            RemoteName.current = RemoteName.display(host: Preferences.shared.qpcHost)
+        }
         engine = GuardEngine(hold: hold,
                              power: PowerMonitor(),
                              thermal: ThermalMonitor(),
@@ -24,10 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                              network: NetworkMonitor())
 
         builder = MenuBuilder(actions: .init(
-            toggleHold: { [weak self] in
-                guard let self else { return }
-                self.engine.setHolding(!self.state.isHolding)
-            },
+            toggleHold: { [weak self] in self?.toggleHold() },
             setAutoOff: { Preferences.shared.autoOffMinutes = $0 },
             openChromeForClaude: { [weak self] in self?.openChromeForClaude() },
             setBatteryFloor: { Preferences.shared.batteryFloor = $0 },
@@ -47,9 +48,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             bringBackFromQPC: { [weak self] in self?.compute.bringBack() },
             openQPCSession: { [weak self] in self?.compute.open(slug: $0) },
             toggleHandoffBeforeSleep: { Preferences.shared.handoffBeforeBatterySleep.toggle() },
-            setQPCHost: { [weak self] in self?.compute.promptForHost() },
+            configureRemoteCompute: { [weak self] in self?.compute.configureRemoteCompute() },
             toggleLaunchAtLogin: { [weak self] in self?.toggleLaunchAtLogin() },
-            runSetup: { [weak self] in self?.showSetupInstructions() },
+            runSetup: { [weak self] in self?.offerSleepSetup() },
+            removeSleepPermission: { [weak self] in self?.removeSleepPermission() },
             quit: { NSApp.terminate(nil) }
         ))
 
@@ -96,6 +98,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.compute.handoffBeforeSleep(deadline: deadline, done: done)
         }
         engine.start()
+
+        // First launch without the sleep rule: offer it once per app version, a moment after the
+        // menu bar icon is up. Switching Keep Awake on without it asks again (toggleHold).
+        if Preferences.shared.sleepSetupPromptedVersion != Self.appVersion {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self, !SleepHold.isAuthorized() else { return }
+                Preferences.shared.sleepSetupPromptedVersion = Self.appVersion
+                self.offerSleepSetup()
+            }
+        }
 
         requestNotificationPermission()
         updateIcon(state)
@@ -316,25 +328,98 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func showSetupInstructions() {
-        present(
-            title: "One-time setup needed",
-            body: """
-            Midnight Oil needs permission to change the system sleep setting, \
-            which requires administrator rights.
+    // MARK: - Sleep permission (one-click admin setup)
 
-            Run this once in Terminal:
-
-            sudo \(setupScriptPath)
-
-            It installs a sudoers rule limited to exactly three pmset commands.
-            """
-        )
+    static var appVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
     }
 
-    private var setupScriptPath: String {
-        let repo = NSHomeDirectory() + "/midnight-oil/scripts/install-sudoers.sh"
-        return repo
+    private var setupRunning = false
+
+    private func toggleHold() {
+        if !state.isHolding && !SleepHold.isAuthorized() {
+            // Turning on without the rule: offer to set it up, then carry on with what was asked.
+            offerSleepSetup { [weak self] in self?.engine.setHolding(true) }
+            return
+        }
+        engine.setHolding(!state.isHolding)
+    }
+
+    /// Explains the rule, and on "Allow…" installs it behind the standard macOS password prompt.
+    /// `afterSuccess` runs once the rule is confirmed working.
+    private func offerSleepSetup(afterSuccess: (() -> Void)? = nil) {
+        guard !setupRunning else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Allow Midnight Oil to control sleep"
+        alert.informativeText = """
+        To keep your Mac awake with the lid closed, Midnight Oil needs to run macOS's pmset command as an administrator. macOS will ask for your password once.
+
+        This adds a rule that allows exactly three commands and nothing else:
+          pmset -a disablesleep 1
+          pmset -a disablesleep 0
+          pmset sleepnow
+
+        You can remove it any time from the Midnight Oil menu → Remove Sleep Permission…
+        """
+        alert.addButton(withTitle: "Allow…")
+        alert.addButton(withTitle: "Not Now")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        runPrivileged(.install) { [weak self] outcome in
+            guard let self else { return }
+            self.engine.refreshAuthorization()
+            switch outcome {
+            case .cancelled: break
+            case .failed(let text):
+                self.present(title: "Couldn't set up sleep permission", body: text)
+            case .success(let text):
+                if SleepHold.isAuthorized() {
+                    self.present(title: "Sleep permission is set up",
+                                 body: "Midnight Oil can now keep your Mac awake with the lid closed.")
+                    afterSuccess?()
+                } else {
+                    self.present(title: "Couldn't set up sleep permission",
+                                 body: text.isEmpty ? "The setup finished, but macOS still doesn't allow the sleep commands." : text)
+                }
+            }
+        }
+    }
+
+    private func removeSleepPermission() {
+        guard !setupRunning else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Remove sleep permission?"
+        alert.informativeText = "This clears the sleep setting, removes the rule and the safety helper. Keep Awake won't work until you set it up again."
+        alert.addButton(withTitle: "Remove…")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        runPrivileged(.uninstall) { [weak self] outcome in
+            guard let self else { return }
+            self.engine.refreshAuthorization()
+            switch outcome {
+            case .cancelled: break
+            case .failed(let text): self.present(title: "Couldn't remove sleep permission", body: text)
+            case .success:
+                self.present(title: "Sleep permission removed",
+                             body: "Midnight Oil can no longer change the sleep setting. You can set it up again from the menu.")
+            }
+        }
+    }
+
+    /// Runs the bundled script behind the admin prompt on a background queue (the prompt blocks
+    /// until answered, and must not wedge the menu bar), then hands the outcome back on the main
+    /// queue. DispatchQueue.main.async, not MainActor.run: the latter never fires while an alert
+    /// is modal.
+    private func runPrivileged(_ action: SleepSetup.Action, done: @escaping (SleepSetup.Outcome) -> Void) {
+        setupRunning = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let outcome = SleepSetup.run(action)
+            DispatchQueue.main.async {
+                self?.setupRunning = false
+                done(outcome)
+            }
+        }
     }
 
     private func present(title: String, body: String) {

@@ -32,6 +32,8 @@ struct QPCRemote {
     static let pingTimeout: TimeInterval = 40
 
     let host: String
+    /// What the user calls this machine ("qpc" for q@qpc).
+    var displayName: String { RemoteName.display(host: host) }
     var run: Runner = QPCRemote.defaultRunner
     var scriptURL: URL? = QPCRemote.bundledScript()
 
@@ -50,15 +52,15 @@ struct QPCRemote {
 
         var errorDescription: String? {
             switch self {
-            case .invalidHost(let h): return "“\(h)” isn't a valid QPC host (expected user@host)."
+            case .invalidHost(let h): return "“\(h)” isn't a valid host (expected user@host)."
             case .tailscale(let m): return m
-            case .unreachable(let m): return "Couldn't reach QPC over ssh: \(m)"
-            case .timedOut(let m): return "QPC didn't answer in time: \(m)"
-            case .helperMissing: return "The QPC helper isn't installed."
-            case .notLoggedIn: return "Claude isn't logged in on QPC. Run `claude` there once and sign in, then try again."
-            case .noTmux: return "tmux isn't installed on QPC (sudo apt install tmux)."
-            case .install(let m): return "Couldn't install the QPC helper: \(m)"
-            case .remote(let m): return "QPC said: \(m)"
+            case .unreachable(let m): return "Couldn't reach \(RemoteName.current) over ssh: \(m)"
+            case .timedOut(let m): return "\(RemoteName.current) didn't answer in time: \(m)"
+            case .helperMissing: return "The helper isn't installed on \(RemoteName.current)."
+            case .notLoggedIn: return "Claude isn't logged in on \(RemoteName.current). Run `claude` there once and sign in, then try again."
+            case .noTmux: return "tmux isn't installed on \(RemoteName.current). Install it there (for example sudo apt install tmux, or brew install tmux)."
+            case .install(let m): return "Couldn't install the helper on \(RemoteName.current): \(m)"
+            case .remote(let m): return "\(RemoteName.current) said: \(m)"
             case .rsync(let m): return "File copy failed: \(m)"
             }
         }
@@ -67,6 +69,7 @@ struct QPCRemote {
     init?(host: String, run: @escaping Runner = QPCRemote.defaultRunner, scriptURL: URL? = QPCRemote.bundledScript()) {
         guard Handoff.isValidHost(host) else { return nil }
         self.host = host
+        RemoteName.current = RemoteName.display(host: host)
         self.run = run
         self.scriptURL = scriptURL
     }
@@ -254,7 +257,7 @@ struct QPCRemote {
             throw Failure.tailscale("Tailscale isn't running (\(s?.backendState ?? "no status")). Start it and try again.")
         }
         if s.peerOnline == false {
-            throw Failure.tailscale("QPC is offline on the tailnet.")
+            throw Failure.tailscale("\(RemoteName.current) is offline on the tailnet.")
         }
     }
 

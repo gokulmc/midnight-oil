@@ -22,9 +22,10 @@ final class MenuBuilder {
         var bringBackFromQPC: () -> Void
         var openQPCSession: (String) -> Void
         var toggleHandoffBeforeSleep: () -> Void
-        var setQPCHost: () -> Void
+        var configureRemoteCompute: () -> Void
         var toggleLaunchAtLogin: () -> Void
         var runSetup: () -> Void
+        var removeSleepPermission: () -> Void
         var quit: () -> Void
     }
 
@@ -34,6 +35,8 @@ final class MenuBuilder {
         var alive: [String: Bool] = [:]
         var busy = false
         var canMove = false
+        /// Display name of the remote machine ("qpc"), for titles.
+        var name = "remote"
     }
 
     private let actions: Actions
@@ -49,13 +52,9 @@ final class MenuBuilder {
 
         if !state.authorized {
             menu.addItem(.separator())
-            let setup = NSMenuItem(title: "Grant permission…",
-                                   action: #selector(Target.run), keyEquivalent: "")
-            setup.target = Target.shared
-            setup.representedObject = actions.runSetup
+            let setup = item("Set Up Sleep Permission…", actions.runSetup)
             setup.image = symbol("lock.shield.fill", .systemRed)
             menu.addItem(setup)
-            menu.addItem(disabled("Run scripts/install-sudoers.sh once"))
         }
 
         if let err = state.lastError {
@@ -69,7 +68,7 @@ final class MenuBuilder {
 
         let toggle = item("Keep Awake with Lid Closed", actions.toggleHold)
         toggle.state = state.isHolding ? .on : .off
-        toggle.isEnabled = state.authorized
+        // Always clickable: without the sleep rule, switching it on offers to set the rule up.
         toggle.image = symbol("lamp.desk")
         menu.addItem(toggle)
 
@@ -90,8 +89,10 @@ final class MenuBuilder {
         menu.addItem(openChrome)
 
         menu.addItem(.separator())
-        addComputeSection(to: menu, compute)
-        menu.addItem(.separator())
+        if prefs.computeEnabled {
+            addComputeSection(to: menu, compute)
+            menu.addItem(.separator())
+        }
 
         let batt = disabled(batteryLine(state.power))
         batt.image = batteryIcon(state.power)
@@ -125,7 +126,7 @@ final class MenuBuilder {
         menu.addItem(offline)
         menu.addItem(networkSleepMenu())
 
-        let hotspotTitle = prefs.hotspotSSID.map { "Hotspot: \($0)…" } ?? "Set hotspot…"
+        let hotspotTitle = prefs.hotspotSSID.map { "Hotspot: \($0)…" } ?? "Hotspot…"
         let hotspotItem = item(hotspotTitle, actions.setHotspot)
         hotspotItem.image = symbol("personalhotspot")
         menu.addItem(hotspotItem)
@@ -157,14 +158,22 @@ final class MenuBuilder {
             menu.addItem(every)
         }
 
-        let handoff = item("Hand off to QPC before battery sleep", actions.toggleHandoffBeforeSleep)
-        handoff.state = prefs.handoffBeforeBatterySleep ? .on : .off
-        handoff.image = symbol("server.rack")
-        menu.addItem(handoff)
+        if prefs.computeEnabled {
+            let handoff = item("Hand Off to \(compute.name) Before Battery Sleep", actions.toggleHandoffBeforeSleep)
+            handoff.state = prefs.handoffBeforeBatterySleep ? .on : .off
+            handoff.image = symbol("server.rack")
+            menu.addItem(handoff)
+        }
 
-        let host = item("QPC host: \(prefs.qpcHost)…", actions.setQPCHost)
-        host.image = symbol("network")
-        menu.addItem(host)
+        let remote = item("Remote Compute…", actions.configureRemoteCompute)
+        remote.image = symbol("network")
+        menu.addItem(remote)
+
+        if state.authorized {
+            let remove = item("Remove Sleep Permission…", actions.removeSleepPermission)
+            remove.image = symbol("lock.open")
+            menu.addItem(remove)
+        }
 
         let login = item("Launch at Login", actions.toggleLaunchAtLogin)
         login.state = launchAtLogin ? .on : .off
@@ -208,21 +217,21 @@ final class MenuBuilder {
     /// Where the sessions are running, and the moves between the two places.
     private func addComputeSection(to menu: NSMenu, _ c: ComputeState) {
         let n = c.records.count
-        let header = disabled(n == 0 ? "Compute: This Mac" : "Compute: QPC · \(n) session\(n == 1 ? "" : "s")")
+        let header = disabled(n == 0 ? "Compute: This Mac" : "Compute: \(c.name) · \(n) session\(n == 1 ? "" : "s")")
         header.image = n == 0 ? symbol("laptopcomputer", .secondaryLabelColor) : symbol("server.rack", .systemGreen)
         menu.addItem(header)
 
-        let move = item(c.busy ? "Working on QPC…" : "Move sessions to QPC", actions.moveToQPC)
+        let move = item(c.busy ? "Working on \(c.name)…" : "Move Sessions to \(c.name)", actions.moveToQPC)
         move.isEnabled = c.canMove && !c.busy
         move.image = symbol("arrow.up.right.circle")
         menu.addItem(move)
 
-        let back = item("Bring sessions back to Mac", actions.bringBackFromQPC)
+        let back = item("Bring Sessions Back to Mac", actions.bringBackFromQPC)
         back.isEnabled = n > 0 && !c.busy
         back.image = symbol("arrow.down.left.circle")
         menu.addItem(back)
 
-        let open = NSMenuItem(title: "Open QPC session", action: nil, keyEquivalent: "")
+        let open = NSMenuItem(title: "Open \(c.name) Session", action: nil, keyEquivalent: "")
         open.image = symbol("terminal")
         open.isEnabled = n > 0
         if n > 0 {

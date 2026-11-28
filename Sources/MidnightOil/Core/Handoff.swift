@@ -10,6 +10,26 @@
 
 import Foundation
 
+/// What the user calls the remote machine in menus, alerts and notifications: the part of
+/// `user@host` after the "@" (first DNS label, unless it is an IP address). The remote helper's
+/// Remote Control session names use it too. Set whenever a host is in play; read from any thread.
+enum RemoteName {
+    private static let lock = NSLock()
+    private static var value = "remote"
+
+    static var current: String {
+        get { lock.lock(); defer { lock.unlock() }; return value }
+        set { lock.lock(); value = newValue; lock.unlock() }
+    }
+
+    static func display(host: String) -> String {
+        var name = host.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false).last.map(String.init) ?? host
+        let isIP = name.allSatisfy { $0.isNumber || $0 == "." } || name.contains(":")
+        if !isIP, let first = name.split(separator: ".").first { name = String(first) }
+        return name.isEmpty ? "remote" : name
+    }
+}
+
 enum Handoff {
     // MARK: - Ignored-file filter constants (twin of mo-remote)
 
@@ -57,11 +77,11 @@ enum Handoff {
         return prefix.isEmpty ? base : "\(base)-\(prefix)"
     }
 
-    /// The name the phone's Remote Control list shows.
-    static func rcName(sessionName: String, repoBase: String) -> String {
+    /// The name the phone's Remote Control list shows: "<remote name> · <session name>".
+    static func rcName(sessionName: String, repoBase: String, remoteName: String = RemoteName.current) -> String {
         let n = sessionName.trimmingCharacters(in: .whitespacesAndNewlines)
         let label = (n.isEmpty || n == "unknown") ? repoBase : n
-        return "qpc · " + String(label.prefix(80))
+        return remoteName + " · " + String(label.prefix(80))
     }
 
     /// `user@host`, nothing else. A leading dash would turn it into an ssh option.
@@ -389,9 +409,9 @@ enum SkipReason: Codable, Equatable {
         case .operationInProgress(let op): return "a \(op) is in progress"
         case .dirtySubmodules(let p): return "dirty submodule: " + p.prefix(3).joined(separator: ", ")
         case .lfsChanges(let p): return "changed Git LFS files: " + p.prefix(3).joined(separator: ", ")
-        case .alreadyOnQPC: return "this repo already has sessions on QPC; bring them back first"
+        case .alreadyOnQPC: return "this repo already has sessions on \(RemoteName.current); bring them back first"
         case .noTranscript: return "no saved conversation yet"
-        case .notWarm: return "repo isn't cloned on QPC yet (too slow for the battery window)"
+        case .notWarm: return "repo isn't cloned on \(RemoteName.current) yet (too slow for the battery window)"
         case .stillRunning: return "didn't stop after being asked; nothing was moved, the session is still yours on the Mac"
         case .busy: return "busy — still working when the wait ran out; try again when it's idle"
         case .waitingForInput: return "waiting for your input"

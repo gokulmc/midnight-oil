@@ -26,6 +26,9 @@ final class Preferences {
         static let warmRepos = "warmRepos"
         static let handoffBeforeBatterySleep = "handoffBeforeBatterySleep"
         static let qpcHost = "qpcHost"
+        static let computeEnabled = "computeEnabled"
+        static let computeMigrationDone = "computeMigrationDone"
+        static let sleepSetupPromptedVersion = "sleepSetupPromptedVersion"
     }
 
     /// `defaults` is injectable so the headless test mode (`--prefs-suite`) and unit tests can use a
@@ -52,8 +55,38 @@ final class Preferences {
             Key.ntfyEnabled: false,
             Key.ntfyIntervalMinutes: 30,
             Key.handoffBeforeBatterySleep: false,
-            Key.qpcHost: "q@qpc",
+            // computeEnabled and qpcHost are deliberately NOT registered: "off" and "empty" are
+            // their defaults (see the getters), but migrateComputeIfNeeded() must be able to tell
+            // "the user never set this" from "the user set it", and a registered default hides that.
         ])
+    }
+
+    /// One-time upgrade step for people who used "Compute on QPC" before it became opt-in
+    /// ("Remote Compute"). If they never touched the new switch and their defaults show they were
+    /// using it (sessions on the remote, warm repos, the battery hand-off, or a stored host), it
+    /// is switched on and, when no host was stored (the old built-in default q@qpc was in use),
+    /// that host is stored so nothing changes for them. Everyone else starts with it off.
+    func migrateComputeIfNeeded() {
+        guard !d.bool(forKey: Key.computeMigrationDone) else { return }
+        defer { d.set(true, forKey: Key.computeMigrationDone) }
+        guard d.object(forKey: Key.computeEnabled) == nil else { return }
+        let storedHost = (d.object(forKey: Key.qpcHost) as? String).map { !$0.isEmpty } ?? false
+        let wasUsing = !qpcSessions.isEmpty || !warmRepos.isEmpty || handoffBeforeBatterySleep || storedHost
+        guard wasUsing else { return }
+        computeEnabled = true
+        if !storedHost { qpcHost = "q@qpc" }
+    }
+
+    /// Remote Compute (moving sessions to an always-on machine). Off until the user turns it on.
+    var computeEnabled: Bool {
+        get { d.bool(forKey: Key.computeEnabled) }
+        set { d.set(newValue, forKey: Key.computeEnabled) }
+    }
+
+    /// The app version for which the first-launch "allow sleep control" prompt was already shown.
+    var sleepSetupPromptedVersion: String? {
+        get { d.string(forKey: Key.sleepSetupPromptedVersion) }
+        set { d.set(newValue, forKey: Key.sleepSetupPromptedVersion) }
     }
 
     var batteryFloor: Int {
@@ -151,15 +184,16 @@ final class Preferences {
         set { d.set(newValue, forKey: Key.warmRepos) }
     }
 
-    /// Opt-in: when the battery floor trips, move warm-repo sessions to QPC before sleeping.
+    /// Opt-in: when the battery floor trips, move warm-repo sessions to the remote machine before sleeping.
     var handoffBeforeBatterySleep: Bool {
         get { d.bool(forKey: Key.handoffBeforeBatterySleep) }
         set { d.set(newValue, forKey: Key.handoffBeforeBatterySleep) }
     }
 
-    /// `user@host` of the always-on box (Tailscale SSH, no keys). Validated on entry.
+    /// `user@host` of the always-on machine (key-less ssh, e.g. Tailscale SSH); empty until
+    /// Remote Compute is set up. Validated on entry.
     var qpcHost: String {
-        get { d.string(forKey: Key.qpcHost) ?? "q@qpc" }
+        get { d.string(forKey: Key.qpcHost) ?? "" }
         set { d.set(newValue, forKey: Key.qpcHost) }
     }
 }
