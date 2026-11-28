@@ -2,16 +2,79 @@
 
 **Close your MacBook. Keep working from your phone.**
 
-A macOS menu bar app that keeps a MacBook awake with the lid shut, so
-[Claude Code Remote Control](https://code.claude.com/docs/en/remote-control)
-sessions stay reachable — with guards so a laptop in a bag can't quietly drain
-itself flat.
-
-Menu bar only. Stock `NSMenu`, no Dock icon, no dependencies.
-
+Midnight Oil is a macOS menu bar app that keeps a MacBook awake with the lid shut, so
+[Claude Code Remote Control](https://code.claude.com/docs/en/remote-control) sessions stay reachable,
+with guards (battery floor, heat, lost network, no Claude sessions left) so a laptop in a bag can't
+quietly drain itself flat. Optionally it can also move your live Claude Code sessions to an always-on
+machine of your own and back (Remote Compute). Menu bar only: stock `NSMenu`, no Dock icon, no
+dependencies.
 
 ![The Midnight Oil menu](docs/menu.png)
 
+## Download
+
+**[Latest release](https://github.com/gokulmc/midnight-oil/releases/latest)**: `MidnightOil-<version>.dmg`,
+signed with a Developer ID and notarized by Apple. macOS 14 or later, Apple silicon and Intel (a universal
+binary). Open the .dmg and drag Midnight Oil to Applications.
+
+## First launch
+
+Midnight Oil appears as a lamp in the menu bar. The first time it launches (once per app version, and again
+whenever you switch **Keep Awake with Lid Closed** on without it), it asks:
+
+> **Allow Midnight Oil to control sleep**
+> To keep your Mac awake with the lid closed, Midnight Oil needs to run macOS's `pmset` command as an
+> administrator. macOS will ask for your password once.
+
+Choose **Allow…** and enter your password in the standard macOS prompt. That runs the setup script bundled
+inside the app (`Contents/Resources/install-sudoers.sh`) as an administrator, which:
+
+- writes `/etc/sudoers.d/midnight-oil`, a rule permitting **exactly three literal commands**, no wildcards,
+  for your user only:
+
+  ```
+  /usr/bin/pmset -a disablesleep 1
+  /usr/bin/pmset -a disablesleep 0
+  /usr/bin/pmset sleepnow
+  ```
+
+  It is validated with `visudo -cf` before it is installed (a malformed sudoers file can lock you out of
+  `sudo`), and the script refuses if `/etc/sudoers` has no `includedir` for `sudoers.d`, since the rule would
+  be silently ignored. `sudo -n pmset -a disablesleep 2` stays refused.
+- installs a crash-safety LaunchAgent, `~/Library/LaunchAgents/com.gokulmc.midnightoil.reset.plist`
+  (owned by you, loaded into your login session), that clears the sleep flag at every login. See
+  [Crash safety](#crash-safety).
+
+Before running the script as root the app checks that its own code signature still verifies, so a tampered
+script in the bundle is refused. If you click **Not Now** the menu keeps a **Set Up Sleep Permission…** row.
+
+To remove it: menu **Remove Sleep Permission…**. That clears the sleep setting, removes the rule and the
+LaunchAgent, and Keep Awake stops working until you set it up again. (The same scripts work from a
+terminal: `sudo scripts/install-sudoers.sh`, `sudo scripts/uninstall.sh`; both take `--user <name>`.)
+
+Midnight Oil does not ask for Location, Accessibility or Full Disk Access. Location is requested only if you
+set a hotspot to rejoin (see [Network resilience](#network-resilience)); the Automation prompt appears only
+when you use **Open … Session** with Remote Compute.
+
+## Using it
+
+Click the lamp and switch on **Keep Awake with Lid Closed**. The header states the current mode:
+
+| Header | Meaning |
+|---|---|
+| **Lid-close: Awake** · 3h 12m held | holding: closing the lid won't sleep it |
+| **Paused — waiting for power** | a guard tripped; it will re-arm itself |
+| **Lid-close: Sleeps** | off: normal macOS behaviour |
+
+### Claude in Chrome
+
+**Open Chrome for Claude** opens claude.ai in the Primary (`Default`) Chrome
+profile via `open -n`, so it works whether Chrome is quit, showing another
+profile's window, or idling in the background with no windows. The status row
+above it says whether the extension's native messaging host
+(`claude --chrome-native-host`) is running for your user, checked when the menu
+opens. It does not prove the extension is signed in or that a Claude Code session
+has selected the browser: use `/chrome` in Claude Code for that.
 
 ---
 
@@ -35,7 +98,7 @@ This is the part most guides get wrong. `caffeinate` and IOKit power assertions
 display, power, and an input device; with only the built-in screen, closing the
 lid sleeps the machine regardless of any assertion a userspace process holds.
 
-Measured on the development machine rather than taken on faith: an unrelated app
+Measured on the maintainer's machine rather than taken on faith: an unrelated app
 held a `PreventUserIdleSystemSleep` assertion continuously for **12h23m**, and the
 Mac still slept three times inside that window — the exact assertion type
 `caffeinate -dimsu` creates.
@@ -51,89 +114,44 @@ drives most of the design below.
 
 ---
 
-## Install
+## Remote Compute
 
-```bash
-git clone https://github.com/gokulmc/midnight-oil.git
-cd midnight-oil
-./build.sh                        # builds + code-signs "Midnight Oil.app"
-sudo scripts/install-sudoers.sh   # one-time privilege grant
-open "Midnight Oil.app"
-```
+Off by default. Turn it on from the menu (**Remote Compute…**) and the **Compute** rows move every live Claude
+Code session off this Mac and onto an always-on machine of yours, so the work keeps running when the Mac sleeps,
+dies or loses signal. Reconnect from Terminal (**Open … Session**) or from the phone, where each session appears
+in Remote Control as `<remote name> · <session name>`.
 
-Requires macOS 14+ and Swift 6. `build.sh` regenerates the app icon, so a fresh
-clone needs no binary assets.
+**You need:** a Mac or Linux machine you can reach with `ssh` **without a password** (for example over Tailscale
+SSH), with `git`, `rsync`, `tmux`, `python3` and Claude Code installed and logged in (`claude`, once). Sessions are started detached
+under `systemd-run --user` when the remote has it (otherwise with `setsid`). In **Remote Compute…** enter `user@host`;
+**Turn On** tests the connection first (the same preflight a move uses, below), installs Midnight Oil's small helper
+(`~/mo/bin/mo-remote`, python3, shipped in the app and updated over ssh whenever its `VERSION` differs), and only
+then switches the feature on. The same dialog changes the host or turns it off; **Turn Off** is refused while
+sessions are still on the remote ("Bring sessions back first").
 
-### The privilege grant
-
-`install-sudoers.sh` writes a `sudoers.d` drop-in permitting **exactly three
-literal commands**, no wildcards:
-
-```
-/usr/bin/pmset -a disablesleep 1
-/usr/bin/pmset -a disablesleep 0
-/usr/bin/pmset sleepnow
-```
-
-It validates with `visudo -cf` before installing — a malformed sudoers file can
-lock you out of `sudo` entirely — and refuses to run if `/etc/sudoers` lacks an
-`includedir` directive, since the drop-in would otherwise be silently ignored.
-
-Verified narrow: `sudo -n pmset -a disablesleep 2` is refused.
-
-Undo everything with `sudo scripts/uninstall.sh`.
-
----
-
-## Usage
-
-Click the lamp in the menu bar and switch on **Keep Awake with Lid Closed**. The
-header states the current mode:
-
-| Header | Meaning |
-|---|---|
-| **Lid-close: Awake** · 3h 12m held | holding — closing the lid won't sleep it |
-| **Paused — waiting for power** | a guard tripped; it will re-arm itself |
-| **Lid-close: Sleeps** | off — normal macOS behaviour |
-
-### Claude in Chrome
-
-**Open Chrome for Claude** opens claude.ai in the Primary (`Default`) Chrome
-profile via `open -n`, so it works whether Chrome is quit, showing another
-profile's window, or idling in the background with no windows. The status row
-above it says whether the extension's native messaging host
-(`claude --chrome-native-host`) is running for your user, checked when the menu
-opens. It does not prove the extension is signed in or that a Claude Code session
-has selected the browser — use `/chrome` in Claude Code for that.
-
-### Compute on QPC
-
-The **Compute** rows move every live Claude Code session off this Mac and onto
-**QPC**, an always-on Ubuntu box on the tailnet, so the work keeps running when the
-Mac sleeps, dies or loses signal. Reconnect from Terminal (**Open QPC session**) or
-from the phone, where each session appears in Remote Control as `qpc · <name>`.
+The *name* in menus, alerts and notifications is the part of `user@host` after the `@` (its first DNS
+label, unless it is an IP address): `me@build-box.example.net` is shown as `build-box`.
 
 | Row | What it does |
 |---|---|
-| **Compute: This Mac** / **QPC · N sessions** | where the sessions are running |
-| **Move sessions to QPC** | stops each session here and resumes it on QPC in tmux |
-| **Bring sessions back to Mac** | asks the QPC sessions to exit, restores the code and conversation here |
-| **Open QPC session ▸** | Terminal on `ssh -t q@qpc tmux attach -t mo-<slug>`; ● shows tmux liveness as of the last menu open |
-| **Hand off to QPC before battery sleep** | opt-in; see the caveat below |
-| **QPC host…** | `user@host`, default `q@qpc` |
+| **Compute: This Mac** / **Compute: *name* · N sessions** | where the sessions are running |
+| **Move Sessions to *name*** | stops each session here and resumes it on the remote in tmux |
+| **Bring Sessions Back to Mac** | asks the remote sessions to exit, restores the code and conversation here |
+| **Open *name* Session ▸** | Terminal on `ssh -t user@host tmux attach -t mo-<slug>`; ● shows tmux liveness as of the last menu open |
+| **Hand Off to *name* Before Battery Sleep** | opt-in; see the caveat below |
 
 What a move does, per repo (repos in parallel, sessions in one repo share one
 snapshot):
 
-1. Preflight: Tailscale is running (it runs `tailscale up` once if stopped), QPC
+1. Preflight: if the Tailscale app is installed it must be running (Midnight Oil runs `tailscale up` once if it is stopped), the remote machine
    answers over ssh, tmux is installed there and **Claude is logged in there**. Any
    failure shows an alert and changes nothing.
 2. Skips, with a reason, before anything is stopped: not a git repo, outside `$HOME` (a
    session whose cwd *is* `$HOME` gets its own reason, "in your home folder itself, not inside a
    repo"), no commits, detached HEAD, merge/rebase/cherry-pick in progress, dirty submodules,
-   changed Git LFS files, no saved conversation, the repo already has sessions on QPC, or
+   changed Git LFS files, no saved conversation, the repo already has sessions on the remote, or
    online-only Google Drive files (see "Google Drive repos" below).
-3. Wait for every session in the repo to be idle (see below), with QPC's first clone running
+3. Wait for every session in the repo to be idle (see below), with the remote machine's first clone running
    in parallel.
 4. **Snapshot before stop.** While the sessions are still running and idle, take the full
    snapshot (S1: the whole worktree, uncommitted and untracked files included, as a tree and a
@@ -145,16 +163,16 @@ snapshot):
    session was idle at S1, so the gap is seconds) and the summary says "used the pre-stop
    snapshot; the post-stop one failed: …". HEAD, your branches and the real index never move.
    The snapshot lives only at `refs/mo/<sessionId>`.
-6. `git push` of that snapshot straight to QPC over the tailnet, only into `refs/mo/*`.
-   **Nothing goes to GitHub.** The only GitHub traffic is QPC making its first clone of
-   a repo, using its own `gh` login.
-7. Git-ignored files (`.env`, `*.local.json`, …) are rsynced to QPC. Regenerable
+6. `git push` of that snapshot straight to the remote over ssh, only into `refs/mo/*`.
+   **Nothing goes to GitHub.** The only GitHub traffic is the remote machine making its first clone of
+   a repo, using its own git credentials (for example `gh auth login`).
+7. Git-ignored files (`.env`, `*.local.json`, …) are rsynced to the remote. Regenerable
    directories are left out (`node_modules`, `.venv`, `venv`, `__pycache__`, `.next`,
    `.turbo`, `dist`, `build`, `.build`, `DerivedData`, `Pods`, `target`, `.gradle`,
    `.terraform`, `.DS_Store`, `.stversions`), files over 50 MiB are skipped, and so is
    any directory entry whose contents total over 200 MiB. The summary lists what was left out.
-8. The conversation transcript is copied to QPC and QPC runs, detached under
-   `systemd-run --user`, `claude --resume <id> --fork-session --remote-control "qpc · <name>"`
+8. The conversation transcript is copied to the remote and the remote runs, detached under
+   `systemd-run --user`, `claude --resume <id> --fork-session --remote-control "<remote name> · <session name>"`
    in tmux `mo-<slug>`. The fork gets a new session id; it holds the full history.
 
 **Google Drive repos.** A repo under `~/Library/CloudStorage/` (Google Drive for desktop) can hold
@@ -196,110 +214,68 @@ skipped the same way. If a session is idle, gets SIGTERM and still doesn't exit 
 it is skipped with "didn't stop after being asked; nothing was moved, the session is still
 yours on the Mac".
 
-If the Mac dies or sleeps in step 7, between the adopt ssh and its reply, QPC still runs the
-session. The Mac writes its record (marked pending) *before* sending adopt, and QPC's state file
+If the Mac dies or sleeps in step 7, between the adopt ssh and its reply, the remote still runs the
+session. The Mac writes its record (marked pending) *before* sending adopt, and the remote's state file
 keeps the Mac paths, so **reconcile** (at launch, and before every bring-back) rebuilds records
-for sessions QPC runs that the Mac lost, and forgets pending records QPC never heard of.
+for sessions the remote runs that the Mac lost, and forgets pending records the remote machine never heard of.
 
 Every ssh, git and rsync call of a handoff shares one multiplexed connection
 (`ControlMaster=auto`, `ControlPersist=60`, socket in `/tmp/mo-ssh-<uid>/`, set `MO_NO_SSH_MUX=1`
 to turn it off) with `ConnectTimeout=15` and `ServerAliveInterval=5`; the preflight retries once
 if the first ssh times out.
 
-Bringing back reverses it: `/exit` into each tmux session, a snapshot on QPC, then on the
-Mac the branch fast-forwards to QPC's head and the worktree takes QPC's uncommitted
-state, so it shows up as ordinary changes. It refuses (and leaves QPC running) when the
+Bringing back reverses it: `/exit` into each tmux session, a snapshot on the remote, then on the
+Mac the branch fast-forwards to the remote's head and the worktree takes the remote's uncommitted
+state, so it shows up as ordinary changes. It refuses (and leaves the remote running) when the
 Mac was edited since the move ("Mac changed since handoff"), or is on another branch. The
 pre-return Mac state is kept at `refs/mo/<sessionId>-premac`. The notification and the
 summary give the forked session id to `claude --resume`.
 
-**One-time QPC setup:**
+**Remote machine setup, once:**
 
 ```
-sudo apt-get install -y tmux git-lfs rsync       # as root, once
-curl -fsSL https://claude.ai/install.sh | bash   # as q: puts claude at ~/.local/bin/claude
-claude                                           # as q: sign in once
-gh auth status                                   # as q: needed for the first clone of a GitHub repo
+# as root: tmux, git, rsync, python3 (and git-lfs if your repos use it)
+sudo apt-get install -y tmux git git-lfs rsync python3     # or brew install tmux git rsync on a Mac
+# as the ssh user: install Claude Code and sign in once
+curl -fsSL https://claude.ai/install.sh | bash
+claude
+# for the first clone of a private GitHub repo, the remote needs its own credentials
+gh auth login
 ```
 
-Midnight Oil installs and updates its own QPC helper (`~/mo/bin/mo-remote`, shipped in
-the app bundle) over ssh whenever its `VERSION` differs. Repos live at `~/mo/<path
-relative to your home>`; never at `~/code-mirror`, which is Syncthing's one-way backup.
+Repos live at `~/mo/<path relative to your home>` on the remote. Session pre-trust ("do you trust this folder?")
+is answered only for folders strictly inside the remote's `~/mo/`, the clones the helper made itself; anything else
+asks you once when you attach.
 
 **Safety:**
 
-- Sessions are stopped on the Mac before they continue on QPC; there are never two
+- Sessions are stopped on the Mac before they continue on the remote; there are never two
   writers. A session that fails midway is reported with its `claude --resume` id.
-- Nothing is pushed to GitHub, and ignored files (secrets included) are copied to QPC
+- Nothing is pushed to GitHub, and ignored files (secrets included) are copied to the remote
   only, the same exposure the Syncthing mirror already has.
 - Everything remote is argv-based; names and paths are validated, never spliced into a
   shell string.
 
 **Battery-floor caveat:** the pre-sleep handoff runs from the battery-floor guard, and
 that guard only fires while the hold is on. It does not cover a Mac that dies lid-open
-with the hold off. It moves only repos QPC has already cloned (a first clone won't fit
+with the hold off. It moves only repos the remote machine has already cloned (a first clone won't fit
 in the 45 s window), pushes the result to the phone feed if that's on, then sleeps.
 
-**Testing it safely:** `MidnightOil --handoff-test to-qpc|to-mac --cwd-prefix <dir>
+**Battery-floor caveat:** the pre-sleep handoff runs from the battery-floor guard, and
+that guard only fires while the hold is on. It does not cover a Mac that dies lid-open
+with the hold off. It moves only repos the remote has already cloned (a first clone won't fit
+in the 45 s window), pushes the result to the phone feed if that's on, then sleeps.
+
+**Testing a handoff safely:** `MidnightOil --handoff-test to-qpc|to-mac --cwd-prefix <dir>
 [--deadline-seconds N] [--idle-wait-seconds N] [--prefs-suite <name>] [--host <user@host>]` runs a move or
 return with no UI, restricted to sessions and records inside `<dir>`, and prints JSON. `--prefs-suite` keeps
-the run's records, warm-repo list and QPC host in that `UserDefaults` suite instead of the app's own
+the run's records, warm-repo list and remote host in that `UserDefaults` suite instead of the app's own
 `com.gokulmc.midnightoil` domain (refused if it names that domain; a flag with no value is an error, never a
-silent fallback); `--host` overrides `qpcHost` for the run only, checked by the same `user@host` rule. It refuses `$HOME`, `/`, anything containing
+silent fallback); `--host` overrides the stored host for the run only, checked by the same `user@host` rule (with
+no stored host and no `--host` the run is refused). It refuses `$HOME`, `/`, anything containing
 `$HOME`, and anything touching `~/Code`. `swift test` covers the logic;
 `MO_LIVE_QPC=1 swift test --filter LiveQPCTests` exercises the real ssh/rsync/git
-plumbing against QPC with a throwaway repo and no Claude session.
-
----
-
-## Testing
-
-```bash
-swift test                          # unit tests: pure logic, git recipes, engine against a fake QPC
-python3 scripts/qpc/test_mo_remote.py
-scripts/e2e.sh [--build] [--with-tailscale-down] [--keep-logs]
-```
-
-`scripts/e2e.sh` is the end-to-end regression test for "Compute on QPC". It runs the headless
-`--handoff-test` binary from `Midnight Oil.app` (pass `--build` to run `./build.sh` first; it refuses a binary
-older than `Sources/` or `scripts/qpc/mo-remote`) against the **real QPC** (`q@qpc` over Tailscale SSH) with
-**real interactive `claude` sessions** driven in a pty (`scripts/e2e/ptyclaude.py`: env scrubbed of
-`CLAUDE*`/`ANTHROPIC_*`/`AI_AGENT`, trust and MCP prompts answered, permission prompts approved). It prints a
-PASS/FAIL table and exits non-zero on any failure. It never uses the GUI and does not touch the running app: it
-always passes `--prefs-suite com.gokulmc.midnightoil.e2e` and `--cwd-prefix /Users/gokulmc/mo-e2e`.
-
-| Case | Checks |
-|---|---|
-| `preflight` | the built bundle carries the repo's helper; the app installs/upgrades it over ssh; `ping` shows the bundled `VERSION`, tmux, `claudeLoggedIn` true (aborts the run with a clear message if not logged in) |
-| `move-basic` | a `dirty` repo (modified, deleted, renamed, untracked, ignored `.env.local` and `node_modules/x.js`, session cwd in `src/`), a `clean` repo, a `two` repo with two sessions in one cwd and a non-repo `plain` session: `to-qpc` exits 0, repo sessions' pids are gone, `plain` is alive with the not-a-repo reason, QPC `git status --porcelain` equals the Mac's per repo, `.env.local` arrived and `node_modules` did not, `tmux mo-*` runs with fork ids, Mac HEAD/branches unchanged |
-| `context` | in the dirty session's QPC tmux: it answers the codeword it was told on the Mac; then creates `from_qpc.txt`, edits `.env.local` and runs `git commit -am "qpc commit"` |
-| `return` | `to-mac`: tmux gone, the commit, `from_qpc.txt` and the `.env.local` edit are on the Mac, the fork transcript is in the Mac's encoded dir, `refs/mo/*` cleaned except the deliberate `-premac`, and `claude --resume <fork> -p` from the Mac answers the codeword |
-| `dirty-mac-refusal` | move `clean` again, edit the Mac copy, `to-mac` skips with "Mac changed since handoff", QPC still runs it, the edit is intact; revert and `to-mac` restores it |
-| `busy-wait` | a session mid `sleep 20 && echo SLEPT-<n>`: `to-qpc` waits, the transcript has the output and no 137, then it moves and comes back |
-| `busy-timeout` | a `sleep 60` with `--idle-wait-seconds 5`: skipped with the busy reason, pid alive, nothing on QPC, the sleep completes |
-| `unreachable` | `--host q@qpc-nonexistent`: preflight error, session not stopped, no git remote or `refs/mo` added |
-| `unreadable` | an untracked `chmod 000` file: skipped with "couldn't read the repo, so nothing was stopped", pid alive; after `chmod 644` it moves and comes back |
-| `kill-mid-handoff` | the headless process is SIGKILLed about 50 ms after the adopt ssh appears (`scripts/e2e/killwatch.py`): the pending record is in the prefs, QPC runs the session, a later `to-mac` restores it and clears the record |
-| `tailscale-down` | only with `--with-tailscale-down`: `Tailscale down`, then `to-qpc` must bring it up and succeed. Tailscale is always restored (also on abort). Off by default because it briefly drops the tailnet |
-| `cleanup` | after the trap has run: nothing left on either side (below) |
-
-Cases 7 and 8 share one session, so `unreachable` runs before `unreadable`.
-
-**Cost.** About 4 to 5 minutes (the 60 s sleep in `busy-timeout` is the floor). 11 small Claude turns
-(`Reply with just OK.`-sized; 12 with `--with-tailscale-down`): 8 typed into local sessions, 2 into the QPC tmux
-session, 1 `claude -p`. The summary line prints the count.
-
-**Cleanup** (a trap, also on Ctrl-C and failures, and once before the run in case a previous run crashed):
-it signals only pids it started (each re-checked against its command line first), kills the QPC tmux sessions
-of this run, removes `~/mo-e2e` and `~/mo/mo-e2e` on QPC, this run's QPC state, staging, log and lock files,
-`*mo-e2e*` transcript dirs and `session-env`/`file-history` of its sessions on both sides, the `mo-e2e` project
-entries of QPC's `~/.claude.json` (under the helper's own lock), and the prefs suite; then a `cleanup` case in
-the table proves it. Logs go to `/tmp/mo-e2e-<uid>/run-*` and are kept only when the run fails (or with
-`--keep-logs`). Not removed: lines the sessions added to `~/.claude/history.jsonl`, and the `mo-e2e` trust
-entries in the **Mac's** `~/.claude.json` — live Claude sessions rewrite that file constantly, so editing it
-risks losing your real settings; the stale entries are harmless.
-
----
+plumbing against a real remote with a throwaway repo and no Claude session.
 
 ## How it works
 
@@ -386,7 +362,7 @@ something unreachable alive. The policy is two-stage:
 
 | Offline for | Action |
 |---|---|
-| 45s | hotspot rejoin attempts begin, backoff capped at 5 min |
+| 45s | hotspot rejoin attempts begin (only if you set one with **Hotspot…** in the menu), backoff capped at 5 min |
 | on "not broadcasting" | **cycle the Wi-Fi radio** so macOS re-runs its own auto-join |
 | 5 min | hold released — Mac does **not** sleep; processes keep running |
 | 30 min | Mac slept (lid must be shut) |
@@ -443,11 +419,12 @@ Core/
   ChromeLauncher.swift opens Chrome in the Primary profile; native-host liveness
   Contracts.swift      shared types; the monitors implement these protocols
   Preferences.swift    UserDefaults, with each default's reasoning documented
-  Handoff.swift        move-to-QPC models + pure logic: naming, grouping, skip reasons
+  Handoff.swift        move-to-remote models + pure logic: naming, grouping, skip reasons
   GitRecipes.swift     snapshot / push / return recipes, ignored-file filter, child env
-  QPCRemote.swift      Tailscale preflight, ssh to mo-remote, helper install, rsync
-  HandoffEngine.swift  orchestration: Mac -> QPC and back
+  QPCRemote.swift      preflight (Tailscale if installed), ssh to mo-remote, helper install, rsync
+  HandoffEngine.swift  orchestration: Mac -> remote and back
   HandoffSummary.swift wording of the result alerts
+  SleepSetup.swift     the admin-prompt AppleScript that runs the bundled install/uninstall script
   HandoffTestMode.swift --handoff-test headless runner, its safety guard, --prefs-suite / --host
 Monitors/
   PowerMonitor.swift            IOKit power sources
@@ -457,12 +434,14 @@ Monitors/
 UI/
   MenuBuilder.swift    stock NSMenu, SF Symbol icons
   AppDelegate.swift    wiring, notifications, login item
-  ComputeController.swift  Compute rows: move / bring back / open / battery hook
+  ComputeController.swift  Remote Compute: turn on/off, move / bring back / open / battery hook
 scripts/qpc/
-  mo-remote            the QPC-side helper (python3, JSON in/out), installed over ssh
+  mo-remote            the remote-side helper (python3, JSON in/out), installed over ssh
   test_mo_remote.py    stdlib tests for it: python3 scripts/qpc/test_mo_remote.py
-scripts/e2e.sh         end-to-end regression against the real QPC (see Testing); helpers in scripts/e2e/
-Tests/MidnightOilTests/  swift test: pure logic, git recipes end to end, engine with a fake QPC
+scripts/install-sudoers.sh, uninstall.sh   the sleep-permission setup, bundled into the app
+scripts/assemble-bundle.sh   shared by build.sh and release.sh
+scripts/e2e.sh         the maintainer's end-to-end regression against real hardware (see Testing)
+Tests/MidnightOilTests/  swift test: pure logic, git recipes end to end, engine with a fake remote
 ```
 
 `SleepHold` is the mechanism and `GuardEngine` is the policy — kept apart so the
@@ -487,10 +466,10 @@ app performing its own radio nudge, and the CoreWLAN rejoin — `associate()` ha
 never executed, and Open Chrome for Claude from a fully quit Chrome or from
 windowless background mode, plus its two failure alerts.
 
-**Compute on QPC, observed:** the helper install/update, `ping`, the Claude-login
+**Remote Compute, observed:** the helper install/update, `ping`, the Claude-login
 refusal, `prepare`, `git push` and `rsync` to a path containing a space, the detached
 `systemd-run` adopt with tmux surviving the unit, `/exit` via tmux, the retire snapshot
-and the return trip, all against the real QPC with a throwaway repo and a stand-in for
+and the return trip, all against a real Linux machine with a throwaway repo and a stand-in for
 `claude`; and the snapshot/apply/return recipes in `swift test`.
 
 **Busy sessions, observed (headless, real `claude` 2.1.319 in a pty, throwaway repos under
@@ -498,9 +477,9 @@ and the return trip, all against the real QPC with a throwaway repo and a stand-
 background task, so `status` went `busy` → `shell` (for the 25 s) → `busy` (writing its reply) →
 `idle`. `to-qpc` started while the sleep ran, printed "Waiting for 1 busy session(s)…", only
 started stopping the session after `idle`, and the transcript's tool result reads `SLEPT25
-[exited with code 0]`. The session then ran in tmux on QPC with a fork id, and `to-mac` brought it
+[exited with code 0]`. The session then ran in tmux on the remote with a fork id, and `to-mac` brought it
 back. With `--idle-wait-seconds 5` and a 60 s sleep the move was skipped with the busy reason,
-the claude process was never signalled (no `refs/mo`, nothing on QPC), and the sleep finished
+the claude process was never signalled (no `refs/mo`, nothing on the remote), and the sleep finished
 with `SLEPT60`. Not observed live: `waiting` (the test Claude ran in auto mode and never asked
 for permission; covered by unit tests only).
 
@@ -513,20 +492,21 @@ before "Stopping…"), and `to-mac` brought it back. The Google Drive case itsel
 that times out) is covered by unit tests with a failing/injected snapshot and stat; a read-only
 `lstat` survey of a real Drive repo found its online-only files without downloading any.
 
-**Compute on QPC, not yet observed:** a real Claude session resumed on QPC (QPC wasn't
-logged in when this was built), so `--resume --fork-session --remote-control`, the
-phone seeing `qpc · …`, and the fork transcript resuming from VS Code's history are
-untested; a move or return of real sessions through the menu (headless `--handoff-test` has now run); the confirm and summary alerts; Open QPC session in
+**Remote Compute, since then:** real Claude sessions have been moved, resumed and brought back by the
+`scripts/e2e.sh` regression (headless, not through the menu).
+
+**Remote Compute, not yet observed:** the phone seeing `<remote name> · …` in Remote Control, and the fork transcript resuming from VS Code's history are
+untested; a move or return of real sessions through the menu (headless `--handoff-test` and `scripts/e2e.sh` have run); the confirm and summary alerts; Open … Session in
 Terminal (macOS Automation prompt); the battery-floor hook firing for real, including
-the ntfy line and the 45 s window; first clone of a GitHub repo through `gh` on QPC;
-submodules and LFS repos on QPC; a *power-loss* "Mac dies mid-handoff" (the process-kill case is
+the ntfy line and the 45 s window; first clone of a GitHub repo through `gh` on the remote;
+submodules and LFS repos on the remote; a *power-loss* "Mac dies mid-handoff" (the process-kill case is
 observed, below).
 
 **Mac dies after adopt, observed:** with a real Claude session started in a pty, the headless
 `to-qpc` was SIGKILLed 0.05 s after the adopt ssh was issued. The pending record was in the app
-prefs and QPC was running the session; `to-mac` reconciled (cleared pending) and brought it back.
-Run again with the prefs record deleted, `to-mac` rebuilt it from QPC's state file (reconcile) and
-brought it back. A pending record for a session QPC never heard of was dropped. Not observed: a real
+prefs and the remote was running the session; `to-mac` reconciled (cleared pending) and brought it back.
+Run again with the prefs record deleted, `to-mac` rebuilt it from the remote's state file (reconcile) and
+brought it back. A pending record for a session the remote never heard of was dropped. Not observed: a real
 power loss (the prefs write could be lost; reconcile covers that case), and the launch-time
 reconcile in the running app.
 
@@ -536,6 +516,113 @@ on the strength of having been written.
 
 ---
 
+---
+
+## Privacy
+
+Midnight Oil has no account, no analytics and no update check. The only network traffic it can produce:
+
+- **Optional phone status** (**Send status to phone**, off by default): a short status line (battery,
+  charging, network name or "offline", thermal state, session count) posted to `https://ntfy.sh/<topic>`. The
+  topic is generated randomly and is the only thing keeping the feed private; anyone who knows it can read it.
+  Heartbeats are silent; only guard events buzz.
+- **Optional ssh to your own remote machine** when Remote Compute is on: ssh, git and rsync to the `user@host`
+  you entered, and nothing else. Nothing is pushed to GitHub by Midnight Oil.
+
+A hotspot password you save is stored in your Keychain. Preferences live in the standard
+`com.gokulmc.midnightoil` defaults domain.
+
+## Uninstall
+
+1. Menu **Remove Sleep Permission…** (clears the sleep setting, removes `/etc/sudoers.d/midnight-oil` and the
+   LaunchAgent). If Remote Compute has sessions on the remote, **Bring Sessions Back to Mac** first.
+2. Quit Midnight Oil and drag it from Applications to the Trash.
+3. Optional: `defaults delete com.gokulmc.midnightoil`, and `rm -rf ~/mo` on the remote machine.
+
+## Build from source
+
+Requires macOS 14+ and Swift 6 (Xcode command line tools).
+
+```bash
+git clone https://github.com/gokulmc/midnight-oil.git
+cd midnight-oil
+./build.sh        # builds "Midnight Oil.app" and signs it with a stable local identity
+```
+
+`build.sh` needs a stable signing identity (not ad-hoc: an ad-hoc signature changes on every rebuild, so macOS
+re-prompts for notification and Keychain access each time). It uses `MidnightOilLocalSign` if it exists, else a
+Developer ID, else `SIGN_IDENTITY=...`; the script explains how to create a local one. It regenerates the app
+icon, so a fresh clone needs no binary assets. The version is in `VERSION` (`1.0.0`) and the build number, an
+integer you bump for every build you hand to someone else, in `BUILD_NUMBER`; they become
+`CFBundleShortVersionString` and `CFBundleVersion`.
+
+`./release.sh` is the maintainer's release build: a universal (arm64 + x86_64) binary assembled in
+`.release-build/` (never touching the local `Midnight Oil.app`), signed with a Developer ID, notarized and
+stapled, then packaged as `dist/MidnightOil-<version>.dmg` (signed, notarized, stapled) and checked with
+`spctl`. It needs a Developer ID identity and a `notarytool` keychain profile (`NOTARY_PROFILE`). Both scripts
+share `scripts/assemble-bundle.sh`, so the two bundles can't drift.
+
+Running the app with `swift run` works for development but has no bundle, so the one-click sleep setup refuses
+(it needs the signed scripts); install the permission once from the repo with `sudo scripts/install-sudoers.sh`.
+
+## Testing
+
+```bash
+swift test                          # unit tests: pure logic, git recipes, engine against a fake remote,
+                                    # AppleScript escaping, the Remote Compute migration, script arg checks
+python3 scripts/qpc/test_mo_remote.py
+```
+
+`install-sudoers.sh` and `uninstall.sh` take `--check-args`, which validates `--user` and exits before touching
+anything, so their argument handling is unit-tested without root.
+
+`scripts/e2e.sh` is the maintainer's end-to-end regression for Remote Compute, on real hardware. It needs a
+real always-on machine and real Claude sessions, so it is not for CI:
+
+```bash
+E2E_HOST=user@host E2E_REMOTE_HOME=/home/user scripts/e2e.sh [--build] [--with-tailscale-down] [--keep-logs]
+```
+
+It runs the headless `--handoff-test` binary from `Midnight Oil.app` (pass `--build` to run `./build.sh` first; it
+refuses a binary older than `Sources/` or `scripts/qpc/mo-remote`) against `$E2E_HOST` with **real interactive
+`claude` sessions** driven in a pty (`scripts/e2e/ptyclaude.py`: env scrubbed of `CLAUDE*`/`ANTHROPIC_*`/
+`AI_AGENT`, trust and MCP prompts answered, permission prompts approved). It prints a PASS/FAIL table and exits
+non-zero on any failure. It never uses the GUI and does not touch the running app: it always passes
+`--prefs-suite com.gokulmc.midnightoil.e2e` and `--cwd-prefix $HOME/mo-e2e`.
+
+| Case | Checks |
+|---|---|
+| `preflight` | the built bundle carries the repo's helper; the app installs/upgrades it over ssh; `ping` shows the bundled `VERSION`, tmux, `claudeLoggedIn` true (aborts the run with a clear message if not logged in) |
+| `move-basic` | a `dirty` repo (modified, deleted, renamed, untracked, ignored `.env.local` and `node_modules/x.js`, session cwd in `src/`), a `clean` repo, a `two` repo with two sessions in one cwd and a non-repo `plain` session: `to-qpc` exits 0, repo sessions' pids are gone, `plain` is alive with the not-a-repo reason, the remote's `git status --porcelain` equals the Mac's per repo, `.env.local` arrived and `node_modules` did not, `tmux mo-*` runs with fork ids, Mac HEAD/branches unchanged |
+| `context` | in the dirty session's remote tmux: it answers the codeword it was told on the Mac; then creates `from_qpc.txt`, edits `.env.local` and runs `git commit -am "qpc commit"` |
+| `return` | `to-mac`: tmux gone, the commit, `from_qpc.txt` and the `.env.local` edit are on the Mac, the fork transcript is in the Mac's encoded dir, `refs/mo/*` cleaned except the deliberate `-premac`, and `claude --resume <fork> -p` from the Mac answers the codeword |
+| `dirty-mac-refusal` | move `clean` again, edit the Mac copy, `to-mac` skips with "Mac changed since handoff", the remote still runs it, the edit is intact; revert and `to-mac` restores it |
+| `busy-wait` | a session mid `sleep 20 && echo SLEPT-<n>`: `to-qpc` waits, the transcript has the output and no 137, then it moves and comes back |
+| `busy-timeout` | a `sleep 60` with `--idle-wait-seconds 5`: skipped with the busy reason, pid alive, nothing on the remote, the sleep completes |
+| `unreachable` | an unreachable `--host`: preflight error, session not stopped, no git remote or `refs/mo` added |
+| `unreadable` | an untracked `chmod 000` file: skipped with "couldn't read the repo, so nothing was stopped", pid alive; after `chmod 644` it moves and comes back |
+| `kill-mid-handoff` | the headless process is SIGKILLed about 50 ms after the adopt ssh appears (`scripts/e2e/killwatch.py`): the pending record is in the prefs, the remote runs the session, a later `to-mac` restores it and clears the record |
+| `tailscale-down` | only with `--with-tailscale-down` (needs the Tailscale app): `Tailscale down`, then `to-qpc` must bring it up and succeed. Tailscale is always restored (also on abort). Off by default because it briefly drops the tailnet |
+| `cleanup` | after the trap has run: nothing left on either side (below) |
+
+Cases 7 and 8 share one session, so `unreachable` runs before `unreadable`.
+
+**Cost.** About 4 to 5 minutes (the 60 s sleep in `busy-timeout` is the floor). 11 small Claude turns
+(`Reply with just OK.`-sized; 12 with `--with-tailscale-down`): 8 typed into local sessions, 2 into the remote tmux
+session, 1 `claude -p`. The summary line prints the count.
+
+**Cleanup** (a trap, also on Ctrl-C and failures, and once before the run in case a previous run crashed):
+it signals only pids it started (each re-checked against its command line first), kills the remote tmux sessions
+of this run, removes `~/mo-e2e` on the Mac and `~/mo/mo-e2e` on the remote, this run's remote state, staging, log
+and lock files, `*mo-e2e*` transcript dirs and `session-env`/`file-history` of its sessions on both sides, the
+`mo-e2e` project entries of the remote's `~/.claude.json` (under the helper's own lock), and the prefs suite; then
+a `cleanup` case in the table proves it. Logs go to `/tmp/mo-e2e-<uid>/run-*` and are kept only when the run
+fails (or with `--keep-logs`). Not removed: lines the sessions added to `~/.claude/history.jsonl`, and the
+`mo-e2e` trust entries in the **Mac's** `~/.claude.json`: live Claude sessions rewrite that file constantly, so
+editing it risks losing your real settings; the stale entries are harmless.
+
+---
+
 ## Licence
 
-MIT.
+MIT, see [LICENSE](LICENSE).
