@@ -139,6 +139,7 @@ def daemon(a, P):
 
     buf = ""
     ready = False
+    mcp_enter_at, mcp_enters = 0.0, 0
     cmd_off = 0
     last_perm = 0.0
     started = time.time()
@@ -180,12 +181,21 @@ def daemon(a, P):
             continue
         if "NewMCPserverfound" in sq and "Entertoconfirm" in sq:
             L("MCP-server prompt: Enter (the default is to continue without it)")
+            # The prompt can be drawn before the TUI reads input (seen at 0.4 s after launch with
+            # claude 2.1.322): wait a moment first, and below resend if it's still not past it.
+            time.sleep(1.0)
             os.write(fd, b"\r")
+            mcp_enter_at = time.time()
             buf = ""
             time.sleep(2)
             continue
 
         sess = read_session(pid)
+        if not ready and sess is None and mcp_enter_at and mcp_enters < 4 and time.time() - mcp_enter_at > 5:
+            L("still no session file after the MCP prompt; Enter again")
+            os.write(fd, b"\r")   # on an empty input box this is a no-op
+            mcp_enters += 1
+            mcp_enter_at = time.time()
         if not ready and sess is not None:
             time.sleep(1.5)  # let the TUI start reading input
             with open(P["sid"], "w") as f:
