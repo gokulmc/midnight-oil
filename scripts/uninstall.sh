@@ -1,12 +1,55 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Reverses scripts/install-sudoers.sh: clears the SleepDisabled flag,
+# Reverses install-sudoers.sh: clears the SleepDisabled flag,
 # removes the sudoers drop-in, and unloads/removes the crash-safety
-# LaunchAgent (LaunchAgents/com.gokulmc.midnightoil.reset.plist).
+# LaunchAgent (com.gokulmc.midnightoil.reset.plist).
 #
 # Safe to run more than once - reports what it actually removed versus
 # what was already absent.
+
+# Usage:
+#   sudo scripts/uninstall.sh                 # the user is $SUDO_USER
+#   uninstall.sh --user <name>                # as root, for <name> (the app does this via
+#                                             # AppleScript, which sets no SUDO_USER)
+#   uninstall.sh --user <name> --check-args   # validate the name, print it, exit.
+#                                             # Needs no root and touches nothing.
+
+TARGET_USER=""
+CHECK_ARGS=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --user)
+      [[ $# -ge 2 ]] || { echo "ERROR: --user needs a user name." >&2; exit 2; }
+      TARGET_USER="$2"; shift 2;;
+    --check-args) CHECK_ARGS=1; shift;;
+    *) echo "ERROR: unknown argument: $1" >&2; exit 2;;
+  esac
+done
+
+validate_user() {
+  local u="$1"
+  if [[ ! "$u" =~ ^[A-Za-z_][A-Za-z0-9_.-]*$ ]]; then
+    echo "ERROR: invalid user name: '$u'" >&2; return 1
+  fi
+  if [[ "$u" == "root" ]]; then
+    echo "ERROR: refusing to act for root." >&2; return 1
+  fi
+  if ! id -u "$u" >/dev/null 2>&1; then
+    echo "ERROR: no such user on this Mac: '$u'" >&2; return 1
+  fi
+}
+
+if [[ -z "$TARGET_USER" ]]; then
+  TARGET_USER="${SUDO_USER:-$(whoami)}"
+fi
+validate_user "$TARGET_USER" || exit 2
+REAL_USER="$TARGET_USER"
+
+if [[ "$CHECK_ARGS" -eq 1 ]]; then
+  echo "user=$REAL_USER"
+  exit 0
+fi
 
 if [[ "$(id -u)" -ne 0 ]]; then
   echo "ERROR: this script must be run as root." >&2
@@ -14,7 +57,6 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
-REAL_USER="${SUDO_USER:-$(whoami)}"
 REAL_UID="$(id -u "$REAL_USER")"
 REAL_HOME="$(dscl . -read "/Users/$REAL_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
 if [[ -z "$REAL_HOME" ]]; then

@@ -3,16 +3,62 @@ set -euo pipefail
 
 # Installs a narrow sudoers rule so Midnight Oil can toggle the kernel
 # SleepDisabled flag without a password prompt. This is what lets the app
-# (and the crash-safety LaunchAgent in
-# LaunchAgents/com.gokulmc.midnightoil.reset.plist) call pmset as root
-# without interactive auth.
+# (and the crash-safety LaunchAgent, com.gokulmc.midnightoil.reset.plist)
+# call pmset as root without interactive auth.
 #
 # The rule permits exactly three literal commands, no wildcards:
 #   /usr/bin/pmset -a disablesleep 1
 #   /usr/bin/pmset -a disablesleep 0
 #   /usr/bin/pmset sleepnow
 #
-# Reversed by scripts/uninstall.sh.
+# Usage:
+#   sudo scripts/install-sudoers.sh            # the user is $SUDO_USER
+#   install-sudoers.sh --user <name>           # as root, for <name> (the app does this
+#                                              # via AppleScript, which sets no SUDO_USER)
+#   install-sudoers.sh --user <name> --check-args   # validate the name, print it, exit.
+#                                                   # Needs no root and touches nothing.
+#
+# Reversed by uninstall.sh (scripts/ in the repo, Contents/Resources in the app).
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+TARGET_USER=""
+CHECK_ARGS=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --user)
+      [[ $# -ge 2 ]] || { echo "ERROR: --user needs a user name." >&2; exit 2; }
+      TARGET_USER="$2"; shift 2;;
+    --check-args) CHECK_ARGS=1; shift;;
+    *) echo "ERROR: unknown argument: $1" >&2; exit 2;;
+  esac
+done
+
+# A user name goes into a sudoers file, so it is validated hard: a conservative
+# POSIX-style name, known to this Mac, and never root.
+validate_user() {
+  local u="$1"
+  if [[ ! "$u" =~ ^[A-Za-z_][A-Za-z0-9_.-]*$ ]]; then
+    echo "ERROR: invalid user name: '$u'" >&2; return 1
+  fi
+  if [[ "$u" == "root" ]]; then
+    echo "ERROR: refusing to grant the rule to root." >&2; return 1
+  fi
+  if ! id -u "$u" >/dev/null 2>&1; then
+    echo "ERROR: no such user on this Mac: '$u'" >&2; return 1
+  fi
+}
+
+if [[ -z "$TARGET_USER" ]]; then
+  TARGET_USER="${SUDO_USER:-$(whoami)}"
+fi
+validate_user "$TARGET_USER" || exit 2
+REAL_USER="$TARGET_USER"
+
+if [[ "$CHECK_ARGS" -eq 1 ]]; then
+  echo "user=$REAL_USER"
+  exit 0
+fi
 
 if [[ "$(id -u)" -ne 0 ]]; then
   echo "ERROR: this script must be run as root." >&2
@@ -20,7 +66,6 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
-REAL_USER="${SUDO_USER:-$(whoami)}"
 SUDOERS_FILE="/etc/sudoers.d/midnight-oil"
 
 echo "Installing sudoers rule for user: $REAL_USER"
@@ -47,8 +92,8 @@ trap 'rm -f "$TMP_FILE"' EXIT
 
 cat > "$TMP_FILE" <<EOF
 # Midnight Oil - lets $REAL_USER run exactly these pmset invocations as
-# root without a password prompt. Installed by scripts/install-sudoers.sh,
-# removed by scripts/uninstall.sh. Intentionally narrow: no wildcards.
+# root without a password prompt. Installed by Midnight Oil's install-sudoers.sh,
+# removed by its uninstall.sh. Intentionally narrow: no wildcards.
 Cmnd_Alias MIDNIGHT_OIL_PMSET = /usr/bin/pmset -a disablesleep 1, /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset sleepnow
 $REAL_USER ALL=(root) NOPASSWD: MIDNIGHT_OIL_PMSET
 EOF
@@ -92,8 +137,10 @@ fi
 # silently. This agent clears the flag at every login so an orphaned hold heals
 # itself. It depends on the sudoers rule installed above, hence the ordering.
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PLIST_SRC="$REPO_ROOT/LaunchAgents/com.gokulmc.midnightoil.reset.plist"
+# In the app bundle the plist sits next to this script (Contents/Resources); in the
+# repo it lives in ../LaunchAgents.
+PLIST_SRC="$SCRIPT_DIR/com.gokulmc.midnightoil.reset.plist"
+[[ -f "$PLIST_SRC" ]] || PLIST_SRC="$SCRIPT_DIR/../LaunchAgents/com.gokulmc.midnightoil.reset.plist"
 USER_HOME="$(dscl . -read "/Users/$REAL_USER" NFSHomeDirectory | awk '{print $2}')"
 AGENT_DIR="$USER_HOME/Library/LaunchAgents"
 PLIST_DST="$AGENT_DIR/com.gokulmc.midnightoil.reset.plist"
@@ -119,4 +166,4 @@ else
 fi
 
 echo ""
-echo "To remove this rule and the crash-safety LaunchAgent, run: scripts/uninstall.sh"
+echo "To remove this rule and the crash-safety LaunchAgent, use \"Remove Sleep Permission…\" in the Midnight Oil menu (or run uninstall.sh)."
