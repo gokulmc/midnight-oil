@@ -23,12 +23,13 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 TARGET_USER=""
+USER_GIVEN=0
 CHECK_ARGS=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --user)
       [[ $# -ge 2 ]] || { echo "ERROR: --user needs a user name." >&2; exit 2; }
-      TARGET_USER="$2"; shift 2;;
+      TARGET_USER="$2"; USER_GIVEN=1; shift 2;;
     --check-args) CHECK_ARGS=1; shift;;
     *) echo "ERROR: unknown argument: $1" >&2; exit 2;;
   esac
@@ -49,7 +50,7 @@ validate_user() {
   fi
 }
 
-if [[ -z "$TARGET_USER" ]]; then
+if [[ "$USER_GIVEN" -eq 0 ]]; then
   TARGET_USER="${SUDO_USER:-$(whoami)}"
 fi
 validate_user "$TARGET_USER" || exit 2
