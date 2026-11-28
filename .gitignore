@@ -14,3 +14,7 @@ AppIcon.iconset/
 
 # python bytecode from scripts/qpc tests
 __pycache__/
+
+# release.sh: notarized DMGs and its staging area
+dist/
+.release-build/
