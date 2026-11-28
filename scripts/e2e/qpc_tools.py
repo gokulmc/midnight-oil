@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""QPC-side helpers for scripts/e2e.sh. Streamed over ssh (`ssh q@qpc python3 - <cmd> ...`), never installed.
+"""QPC-side helpers for scripts/e2e.sh. Streamed over ssh (`ssh $E2E_HOST python3 - <cmd> ...`), never installed.
 
   status SESSION_ID               the ~/.claude/sessions file of the Claude with that session id (JSON, {} if none)
   tmux                            JSON list of {name, path} for every tmux session
@@ -27,7 +27,8 @@ import time
 HOME = os.path.expanduser("~")
 MO = os.path.join(HOME, "mo")
 E2E = os.path.join(MO, "mo-e2e")
-MAC_PREFIX = "/Users/gokulmc/mo-e2e"
+# The Mac-side prefix the e2e uses (<Mac home>/mo-e2e), passed in by lib.sh's qpy().
+MAC_PREFIX = os.environ.get("MO_E2E_MAC_PREFIX", "")
 CLAUDE = os.path.join(HOME, ".claude")
 CLAUDE_JSON = os.path.join(HOME, ".claude.json")
 
@@ -53,7 +54,7 @@ def states():
                 st = json.load(fh)
         except (OSError, ValueError):
             continue
-        if str(st.get("rel", "")).startswith("mo-e2e/") or str(st.get("macToplevel", "")).startswith(MAC_PREFIX):
+        if str(st.get("rel", "")).startswith("mo-e2e/") or (MAC_PREFIX and str(st.get("macToplevel", "")).startswith(MAC_PREFIX)):
             out.append((f, st))
     return out
 

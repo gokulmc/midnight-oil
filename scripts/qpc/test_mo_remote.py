@@ -80,9 +80,9 @@ class Validation(unittest.TestCase):
             self.assertFalse(mo.BRANCH_RE.match(bad), bad)
 
     def test_encode_path(self):
-        p = "/Users/gokulmc/Library/CloudStorage/GoogleDrive-mcgokul123@gmail.com/My Drive/Code/x"
+        p = "/Users/user/Library/CloudStorage/GoogleDrive-user@example.com/My Drive/Code/x"
         self.assertEqual(mo.encode_path(p),
-                         "-Users-gokulmc-Library-CloudStorage-GoogleDrive-mcgokul123-gmail-com-My-Drive-Code-x")
+                         "-Users-user-Library-CloudStorage-GoogleDrive-user-example-com-My-Drive-Code-x")
         self.assertEqual(mo.encode_path("/home/q/mo/a b/c"), "-home-q-mo-a-b-c")
         self.assertEqual(mo.encode_path("/x/\U0001F600"), "-x---")  # astral = two UTF-16 units
 

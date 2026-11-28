@@ -5,9 +5,9 @@ final class PureLogicTests: XCTestCase {
     // MARK: encoding / naming
 
     func testEncodePathDriveCase() {
-        let p = "/Users/gokulmc/Library/CloudStorage/GoogleDrive-mcgokul123@gmail.com/My Drive/Code/x"
+        let p = "/Users/user/Library/CloudStorage/GoogleDrive-user@example.com/My Drive/Code/x"
         XCTAssertEqual(Handoff.encodePath(p),
-                       "-Users-gokulmc-Library-CloudStorage-GoogleDrive-mcgokul123-gmail-com-My-Drive-Code-x")
+                       "-Users-user-Library-CloudStorage-GoogleDrive-user-example-com-My-Drive-Code-x")
         XCTAssertEqual(Handoff.encodePath("/home/q/mo/a b/c"), "-home-q-mo-a-b-c")
         XCTAssertEqual(Handoff.encodePath("/x/\u{1F600}"), "-x---", "astral = two UTF-16 units, as in JS")
         XCTAssertEqual(Handoff.encodePath("é"), "-")

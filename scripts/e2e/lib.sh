@@ -66,7 +66,7 @@ shell_join() { local o="" a; for a in "$@"; do o+=" $(printf '%q' "$a")"; done; 
 # qx cmd args...        run a command on QPC; every argument is quoted for the remote shell
 qx() { ssh -n "${SSH_OPTS[@]}" "$QHOST" "$(shell_join "$@")"; }
 # qpy sub args...       run scripts/e2e/qpc_tools.py there (streamed over stdin, never installed)
-qpy() { ssh "${SSH_OPTS[@]}" "$QHOST" "$(shell_join python3 - "$@")" < "$E2E_DIR/qpc_tools.py"; }
+qpy() { ssh "${SSH_OPTS[@]}" "$QHOST" "$(shell_join env "MO_E2E_MAC_PREFIX=$PREFIX" python3 - "$@")" < "$E2E_DIR/qpc_tools.py"; }
 # mo_remote 'json'      call the installed helper the way the app does
 mo_remote() { printf '%s' "$1" | ssh "${SSH_OPTS[@]}" "$QHOST" 'python3 ~/mo/bin/mo-remote'; }
 qpc_reachable() { ssh -n -o BatchMode=yes -o ConnectTimeout=8 "${SSH_OPTS[@]}" "$QHOST" true >/dev/null 2>&1; }

@@ -52,7 +52,7 @@ final class QPCRemoteTests: XCTestCase {
     }
 
     func testTailscaleParse() {
-        let json = #"{"BackendState":"Running","Peer":{"a":{"HostName":"dmk15","DNSName":"dmk15.ts.x.","Online":true},"b":{"HostName":"qpc","DNSName":"qpc.ts.x.","Online":false}}}"#
+        let json = #"{"BackendState":"Running","Peer":{"a":{"HostName":"host-a","DNSName":"host-a.ts.x.","Online":true},"b":{"HostName":"qpc","DNSName":"qpc.ts.x.","Online":false}}}"#
         let s = QPCRemote.parseTailscale(Data(json.utf8), hostName: "QPC")
         XCTAssertEqual(s, QPCRemote.TailscaleStatus(backendState: "Running", peerOnline: false))
         XCTAssertEqual(QPCRemote.parseTailscale(Data(json.utf8), hostName: "elsewhere")?.peerOnline, nil)
@@ -156,7 +156,7 @@ final class QPCRemoteTests: XCTestCase {
         var first = true
         let inner = fake.runner
         let remote = QPCRemote(host: "q@qpc", run: { path, args, t, stdin, env in
-            if path == "/usr/bin/ssh", first { first = false; return (255, "Connection to 100.64.0.3 port 22 timed out") }
+            if path == "/usr/bin/ssh", first { first = false; return (255, "Connection to 100.64.0.10 port 22 timed out") }
             return inner(path, args, t, stdin, env)
         })!
         XCTAssertNoThrow(try remote.preflight())

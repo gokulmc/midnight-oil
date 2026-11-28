@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
-# End-to-end regression test for Midnight Oil's "Compute on QPC", against the real QPC (q@qpc over
-# Tailscale SSH) with real interactive `claude` sessions. Self-checking (PASS/FAIL table, non-zero exit on any
+# End-to-end regression test for Midnight Oil's Remote Compute, against a real always-on machine
+# (reached with key-less ssh, e.g. Tailscale SSH) with real interactive `claude` sessions.
+#
+#   E2E_HOST=user@host E2E_REMOTE_HOME=/home/user scripts/e2e.sh [options]
+#
+# E2E_HOST is the remote machine, E2E_REMOTE_HOME its home directory (both required: this is the
+# maintainer's real-hardware regression, there is no default machine). The Mac side lives in
+# $HOME/mo-e2e. Self-checking (PASS/FAIL table, non-zero exit on any
 # failure) and self-cleaning (a trap removes everything it made on both machines and proves it).
 #
 #   scripts/e2e.sh [--build] [--with-tailscale-down] [--keep-logs] [--allow-stale]
@@ -13,10 +19,10 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 E2E_DIR="$REPO/scripts/e2e"
 
 # ---------------------------------------------------------------------------------- constants
-readonly PREFIX=/Users/gokulmc/mo-e2e              # the ONLY --cwd-prefix this script ever passes
+readonly PREFIX="$HOME/mo-e2e"                   # the ONLY --cwd-prefix this script ever passes
 readonly SUITE=com.gokulmc.midnightoil.e2e         # the ONLY prefs suite
-readonly QHOST=q@qpc
-readonly QHOME=/home/q
+readonly QHOST="${E2E_HOST:-}"
+readonly QHOME="${E2E_REMOTE_HOME:-}"
 readonly QMO=$QHOME/mo
 readonly TAILSCALE=/Applications/Tailscale.app/Contents/MacOS/Tailscale
 APP="$REPO/Midnight Oil.app/Contents/MacOS/MidnightOil"
@@ -31,7 +37,7 @@ for a in "$@"; do
     --with-tailscale-down) WITH_TS_DOWN=1;;
     --keep-logs) KEEP_LOGS=1;;
     --allow-stale) ALLOW_STALE=1;;
-    -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+    -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "unknown option: $a (try --help)" >&2; exit 2;;
   esac
 done
@@ -39,7 +45,12 @@ done
 # Behave like a session opened in Terminal, not one nested inside another Claude.
 for v in $(compgen -e); do case "$v" in CLAUDE*|ANTHROPIC_*|AI_AGENT) unset "$v";; esac; done
 
-[ "$HOME" = /Users/gokulmc ] || { echo "e2e: HOME is $HOME; this script is pinned to /Users/gokulmc" >&2; exit 2; }
+[ -n "$HOME" ] && [ -d "$HOME" ] || { echo "e2e: HOME is not set to a directory" >&2; exit 2; }
+if [ -z "$QHOST" ] || [ -z "$QHOME" ]; then
+  echo "e2e: set E2E_HOST (user@host of the remote machine) and E2E_REMOTE_HOME (its home directory), e.g." >&2
+  echo "     E2E_HOST=me@my-server E2E_REMOTE_HOME=/home/me scripts/e2e.sh --build" >&2
+  exit 2
+fi
 [ "$(uname)" = Darwin ] || { echo "e2e: macOS only" >&2; exit 2; }
 
 mkdir -p "$ROOT" "$SESS" "$RUN"; chmod 700 "$ROOT"
@@ -121,7 +132,7 @@ kill_tracked() {
 }
 
 mac_cleanup() {
-  [ "$PREFIX" = /Users/gokulmc/mo-e2e ] || { echo "refusing to clean $PREFIX" >&2; return 1; }
+  [ "$PREFIX" = "$HOME/mo-e2e" ] || { echo "refusing to clean $PREFIX" >&2; return 1; }
   local sids; sids="$(csv_of "$ROOT/sids"),$(cat "$SESS"/*.sid 2>/dev/null | tr '\n' ',')"
   python3 - "$PREFIX" "$sids" <<'PY'
 import glob, json, os, re, shutil, sys, tempfile
@@ -142,7 +153,8 @@ for f in glob.glob(os.path.join(claude, "sessions", "*.json")):
         for g in [f] + glob.glob(f[:-5] + ".*.key"):
             try: os.unlink(g)
             except OSError: pass
-for d in glob.glob(os.path.join(claude, "projects", "*Users-gokulmc-mo-e2e*")):
+encoded = re.sub(r"[^A-Za-z0-9]", "-", prefix).lstrip("-")
+for d in glob.glob(os.path.join(claude, "projects", "*" + encoded + "*")):
     shutil.rmtree(d, ignore_errors=True)
 for sid in sids:
     if re.match(r"^[0-9a-f-]{36}$", sid):
@@ -557,7 +569,7 @@ case_unreachable() {
   local d="$PREFIX/busy2" pid; pid=$(sess_pid b2)
   # Reset anything the busy-timeout run legitimately left (the qpc remote it adds while preparing).
   mgit "$d" remote remove qpc >/dev/null 2>&1 || true
-  E_HOST=q@qpc-nonexistent; engine unreach to-qpc; E_HOST=
+  E_HOST=nobody@e2e-nonexistent.invalid; engine unreach to-qpc; E_HOST=
   ne "to-qpc exits non-zero" 0 "$E_RC"
   ne "preflightError is reported" null "$(jget "$E_OUT" "d['preflightError']")"
   eq "nothing moved" 0 "$(jget "$E_OUT" "len(d['moved'])")"
